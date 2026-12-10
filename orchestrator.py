@@ -85,7 +85,7 @@ def call_ollama_raw(model: str, messages: list[dict], json_mode: bool = False, t
         "model": model,
         "messages": messages,
         "stream": False,
-        "options": {"num_ctx": 32768, "temperature": 0.2},
+        "options": {"num_ctx": 32768, "temperature": 0.2, "top_p": 0.9},
     }
     if json_mode:
         payload["format"] = "json"
@@ -169,6 +169,14 @@ def _load_local_rules() -> str:
     return ""
 
 
+def _clean_local_output(text: str) -> str:
+    """Extract <output>...</output> or strip internal <thinking>...</thinking> blocks."""
+    out_match = re.search(r"(?is)<output>(.*?)</output>", text)
+    if out_match:
+        return out_match.group(1).strip()
+    return re.sub(r"(?is)<thinking>.*?</thinking>", "", text).strip()
+
+
 def run_local(task: str, model: str, project_dir: Path) -> str:
     """Execute the task on Ollama with read/write file and web tools."""
     rules = _load_local_rules()
@@ -186,11 +194,11 @@ def run_local(task: str, model: str, project_dir: Path) -> str:
         messages.append(msg)
         tool_calls = _extract_tool_calls(msg)
         if not tool_calls:
-            return str(msg.get("content", "")).strip()
+            return _clean_local_output(str(msg.get("content", "")))
         for name, args in tool_calls:
             result = execute_local_tool(name, args, project_dir, ALLOWED_UNATTENDED_ROOT)
             messages.append({"role": "tool", "content": result})
-    return str(messages[-1].get("content", "")).strip()
+    return _clean_local_output(str(messages[-1].get("content", "")))
 
 
 def run_claude(task: str, project_dir: Path, unattended: bool, model_alias: str) -> str:
