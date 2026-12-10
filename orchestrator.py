@@ -47,9 +47,9 @@ ROUTER_SYSTEM_PROMPT = """You are a cost-aware 3-tier task router. Classify the 
 {"tier": "light" | "standard" | "heavy", "provider": "local" | "claude" | "antigravity", "reason": "<short reason>"}
 
 Tier rules (strictly use the lightest tier that fits):
-- "light": Summarizing, listing/reading files or directories, fetching/presenting website data, simple text generation, data analysis, quick Q&A, or small single-file edits.
-  - Use provider "local" by default for light tasks (local Ollama has list_dir, read_file, write_file, edit_file, and fetch_url tools).
-  - Use provider "claude" (Haiku) or "antigravity" (Flash-Lite) only if shell/git commands are needed.
+- "light": Summarizing local files/folders, simple text generation, quick Q&A, or small single-file edits.
+  - Use provider "local" ONLY for pure Q&A, text generation, or simple local file inspection.
+  - Use provider "claude" (Haiku) or "antigravity" (Flash-Lite) for web lookups, setup guides, external docs, or shell/git commands.
   - NEVER pick "heavy" or "standard" for summarizing, text generation, or simple data analysis.
 - "standard": ALL multi-file implementation tasks — writing features, coding, bug fixes, writing tests, or routine refactors.
   - Use provider "claude" (Sonnet) or "antigravity" (Gemini Hydrogen).
@@ -195,16 +195,19 @@ def run_local(task: str, model: str, project_dir: Path) -> str:
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": task},
     ]
-    for _ in range(6):
+    for _ in range(5):
         msg = call_ollama_raw(model, messages, tools=TOOL_SCHEMAS)
         messages.append(msg)
         tool_calls = _extract_tool_calls(msg)
         if not tool_calls:
             return _clean_local_output(str(msg.get("content", "")))
         for name, args in tool_calls:
+            print(f"[Local tool -> {name}]", file=sys.stderr, flush=True)
             result = execute_local_tool(name, args, project_dir, ALLOWED_UNATTENDED_ROOT)
             messages.append({"role": "tool", "content": result})
-    return _clean_local_output(str(messages[-1].get("content", "")))
+
+    final_msg = call_ollama_raw(model, messages)
+    return _clean_local_output(str(final_msg.get("content", "")))
 
 
 def run_claude(task: str, project_dir: Path, unattended: bool, model_alias: str) -> str:
@@ -329,7 +332,7 @@ def main() -> int:
     claude_model = args.claude_model or prompt_override.get("claude_model") or default_claude
     gemini_model = args.gemini_model or prompt_override.get("gemini_model") or default_gemini
 
-    print(f"[Router -> tier={tier}, provider={provider}] {reason}", file=sys.stderr)
+    print(f"[Router -> tier={tier}, provider={provider}] {reason}", file=sys.stderr, flush=True)
 
     if provider == "local":
         try:
@@ -340,7 +343,7 @@ def main() -> int:
             print(reply)
             return 0
         except Exception as exc:
-            print(f"[Fallback -> claude ({claude_model})] Local model failed: {exc}", file=sys.stderr)
+            print(f"[Fallback -> claude ({claude_model})] Local model failed: {exc}", file=sys.stderr, flush=True)
             provider = "claude"
 
     use_unattended = args.unattended and is_within_allowed_root(project_dir)
@@ -349,21 +352,21 @@ def main() -> int:
             "Orchestrator approval needed outside E:\\Personal_Projects",
             f"Target: {project_dir}\nTask: {args.task[:300]}",
         )
-        print(f"[Scope guard] {project_dir} is outside {ALLOWED_UNATTENDED_ROOT}; prompting instead of failing.", file=sys.stderr)
+        print(f"[Scope guard] {project_dir} is outside {ALLOWED_UNATTENDED_ROOT}; prompting instead of failing.", file=sys.stderr, flush=True)
 
     if provider == "claude":
         try:
-            print(f"[Claude model -> {claude_model}]", file=sys.stderr)
+            print(f"[Claude model -> {claude_model}]", file=sys.stderr, flush=True)
             print(run_claude(args.task, project_dir, use_unattended, claude_model))
             return 0
         except RuntimeError as exc:
             if not is_claude_limit_error(exc):
                 raise
-            print(f"[Fallback -> antigravity ({gemini_model})] Claude limit reached: {exc}", file=sys.stderr)
+            print(f"[Fallback -> antigravity ({gemini_model})] Claude limit reached: {exc}", file=sys.stderr, flush=True)
             print(asyncio.run(run_antigravity(args.task, project_dir, gemini_model)))
             return 0
 
-    print(f"[Antigravity model -> {gemini_model}]", file=sys.stderr)
+    print(f"[Antigravity model -> {gemini_model}]", file=sys.stderr, flush=True)
     print(asyncio.run(run_antigravity(args.task, project_dir, gemini_model)))
     return 0
 
