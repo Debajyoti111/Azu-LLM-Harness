@@ -12,6 +12,9 @@ venv/
 # OpenClaw local config with tokens
 openclaw/openclaw.json
 
-# Shared cross-model session history
+# Shared cross-model SQLite DB and legacy session history
 session_history.json
+*.db
+*.db-wal
+*.db-shm
 
