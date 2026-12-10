@@ -1,4 +1,19 @@
 {
+  "models": {
+    "providers": {
+      "ollama": {
+        "apiKey": "ollama-local",
+        "baseUrl": "http://127.0.0.1:11434"
+      }
+    }
+  },
+  "agents": {
+    "defaults": {
+      "model": {
+        "primary": "ollama/qwen2.5-coder:7b"
+      }
+    }
+  },
   "channels": {
     "telegram": {
       "enabled": true,

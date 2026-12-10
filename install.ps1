@@ -15,15 +15,28 @@ function Test-Tool {
     return $null -ne (Get-Command $Name -ErrorAction SilentlyContinue)
 }
 
-Write-Host "=== 1. Checking Prerequisites ===" -ForegroundColor Cyan
+Write-Host "=== 1. Checking & Installing Prerequisites ===" -ForegroundColor Cyan
 if (-not (Test-Tool "node")) {
-    Write-Error "Node.js not found. Install Node.js 24+ (or 18+) from https://nodejs.org/ and re-run."
+    if (Test-Tool "winget") {
+        winget install --id OpenJS.NodeJS.LTS -e --silent --accept-package-agreements --accept-source-agreements
+    } else {
+        Write-Error "Node.js not found. Install Node.js 24+ from https://nodejs.org/ and re-run."
+    }
 }
 if (-not (Test-Tool "python")) {
-    Write-Error "Python not found. Install Python 3.10+ from https://python.org/ and re-run."
+    if (Test-Tool "winget") {
+        winget install --id Python.Python.3.12 -e --silent --accept-package-agreements --accept-source-agreements
+    } else {
+        Write-Error "Python not found. Install Python 3.10+ from https://python.org/ and re-run."
+    }
 }
-Write-Host ("Node: " + (node --version))
-Write-Host ("Python: " + (python --version))
+if (-not (Test-Tool "ollama")) {
+    if (Test-Tool "winget") {
+        winget install --id Ollama.Ollama -e --silent --accept-package-agreements --accept-source-agreements
+    } else {
+        Write-Warning "Ollama not found. Install Ollama 0.17+ from https://ollama.com/download."
+    }
+}
 
 Write-Host "`n=== 2. Installing Claude Code ===" -ForegroundColor Cyan
 if (Test-Tool "claude") {
@@ -50,16 +63,26 @@ New-Item -ItemType Directory -Path $SkillDest -Force | Out-Null
 Copy-Item -Path (Join-Path $PSScriptRoot "openclaw\skills\llm-orchestrator\SKILL.md") -Destination (Join-Path $SkillDest "SKILL.md") -Force
 Write-Host "Installed OpenClaw skill to $SkillDest"
 
-Write-Host "`n=== 6. Checking Ollama & Local Router Model ===" -ForegroundColor Cyan
-if (-not (Test-Tool "ollama")) {
+Write-Host "`n=== 6. Configuring Ollama Model & OpenClaw Default ===" -ForegroundColor Cyan
+[Environment]::SetEnvironmentVariable("OLLAMA_API_KEY", "ollama-local", "User")
+$env:OLLAMA_API_KEY = "ollama-local"
+"ollama-local" | openclaw models auth paste-api-key --provider ollama
+openclaw config set models.providers.ollama.apiKey "ollama-local"
+openclaw config set models.providers.ollama.baseUrl "http://127.0.0.1:11434"
+openclaw models set "ollama/$LocalModel"
+
+$ollamaExe = Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe"
+if ((Test-Tool "ollama") -or (Test-Path $ollamaExe)) {
+    if (-not $SkipOllamaPull) {
+        Write-Host "Pulling local router model: $LocalModel"
+        if (Test-Tool "ollama") { ollama pull $LocalModel } else { & $ollamaExe pull $LocalModel }
+    }
+} else {
     Write-Warning "Ollama not found. Install Ollama 0.17+ from https://ollama.com/download, then run: ollama pull $LocalModel"
-} elseif (-not $SkipOllamaPull) {
-    Write-Host "Pulling local router model: $LocalModel"
-    ollama pull $LocalModel
 }
 
 Write-Host "`n=== Setup Complete ===" -ForegroundColor Green
 Write-Host "Next steps:"
-Write-Host "  1. Authenticate Claude Code: claude"
-Write-Host "  2. Configure OpenClaw + Telegram: npx openclaw@latest"
-Write-Host "  3. Test router: python orchestrator.py `"Summarize this repo`""
+Write-Host "  1. Copy .env.example to .env and add your keys (GEMINI_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)"
+Write-Host "  2. Authenticate Claude Code: claude"
+Write-Host "  3. Start servers anytime: .\start-orchestrator.ps1"

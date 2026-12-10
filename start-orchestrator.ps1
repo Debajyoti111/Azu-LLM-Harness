@@ -6,6 +6,7 @@ $ErrorActionPreference = "Continue"
 
 Write-Host "=== 1. Starting Ollama (GPU Offload) ===" -ForegroundColor Cyan
 $env:GGML_VK_VISIBLE_DEVICES = "0"
+$env:OLLAMA_API_KEY = "ollama-local"
 try {
     Invoke-RestMethod "http://localhost:11434/api/tags" -TimeoutSec 2 | Out-Null
     Write-Host "Ollama is already running on http://localhost:11434"
@@ -21,5 +22,12 @@ try {
 }
 
 Write-Host "`n=== 2. Starting OpenClaw Telegram Gateway ===" -ForegroundColor Cyan
-openclaw gateway start
+$gwUp = Test-NetConnection -ComputerName 127.0.0.1 -Port 18789 -InformationLevel Quiet -WarningAction SilentlyContinue
+if ($gwUp) {
+    Write-Host "OpenClaw Gateway is already running on http://127.0.0.1:18789"
+} else {
+    Start-Process -FilePath "openclaw" -ArgumentList "gateway", "run" -WindowStyle Hidden
+    Start-Sleep -Seconds 3
+    Write-Host "Started OpenClaw Gateway on http://127.0.0.1:18789"
+}
 openclaw gateway status
