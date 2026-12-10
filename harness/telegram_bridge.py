@@ -44,35 +44,28 @@ def project_folder_for(name: str) -> tuple[Path | None, str]:
     return folder, ""
 OFFSET_FILE = STATE_DIR / "telegram_offset"
 
-HELP_TEXT = """**One chat for all your agents.** Just type a request.
+HELP_INTRO = """**One chat for all your agents.** Just type a request.
 
 **Projects** (each keeps its own context and folder)
 - No project selected? I start a temporary one, name it, and tell you.
 - `#name your request` sends one message to another project.
 - Mention a path under your workspace and I switch to that folder's project.
-- `/projects` list · `/use <name|id>` switch · `/create <name> [folder]` new
-- `/rename <name>` · `/keep` make a temp project permanent · `/end` deselect
-- `/delete [name|id]` asks whether to delete or archive, then asks separately before wiping its saved context
+- `/projects` shows a button per project: tap one to switch. `/switch <name>` also takes part of a name.
+- `/delete` asks whether to delete or archive, then asks separately before wiping saved context.
 
 **Jobs**
-- `/status` running and queued jobs · `/cancel` stop the current job · `/cancel all` also clear the queue
 - Message sent while a job runs? It is queued, and buttons let you interrupt the job and fold the new message into its context, keep it queued, or drop it.
 
 **Safety**
 - Risky actions (deleting files, secrets, paths outside your workspace) pause and ask you with Allow / Deny buttons. No answer in 10 minutes counts as Deny.
-
-**Google**
-- `/google` shows whether Gmail, Calendar and Drive are connected and how to log in. Sending mail and creating or changing events or files always asks you first.
-
-**Context**
-- `/history` · `/forget <n>` · `/clear` (alias `/new`) wipes this project's context
+- Sending mail and creating or changing events, files, Docs or Sheets always asks you first.
 
 **Agents**
 - Default is **auto**: the router picks the cheapest model that fits each request.
-- `/model` show this project's choice · `/model <opus|sonnet|haiku|hydrogen|flash-lite|local|claude|antigravity|agent>` pin it · `/model auto` back to automatic
-- `/setmodel` list defaults · `/setmodel <light|standard|heavy|gemini-light|gemini|local> <model id>` change one (`reset` restores it)
+- `/model <opus|sonnet|haiku|hydrogen|flash-lite|local|claude|antigravity|agent>` pins this project, `/model auto` goes back to automatic.
+- `/setmodel <light|standard|heavy|gemini-light|gemini|local> <model id>` changes a default (`reset` restores it).
 - A pinned model is always used. If it hits a usage limit or fails, I warn you and fall back to the next safest option.
-- One-off: say `use opus` etc. in a message. `/models` · `/agents` · `/help`"""
+- One-off: say `use opus` etc. in a message."""
 
 
 @dataclass
@@ -90,6 +83,56 @@ class Job:
 
 
 APPROVAL_FOOTER = "Allow this?"
+
+
+@dataclass(frozen=True)
+class Command:
+    """One bot command. This table drives the dispatcher, /help and the Telegram menu (setMyCommands)."""
+
+    name: str  # primary name, shown in the menu: lowercase a-z, 0-9, _ ; at most 32 characters
+    description: str  # one line, at most 256 characters
+    handler: str  # Harness method: async def (self, arg, active, msg_id)
+    aliases: tuple[str, ...] = ()
+
+
+COMMANDS: tuple[Command, ...] = (
+    Command("projects", "List projects with switch buttons (/projects all includes archived)", "cmd_projects", ("chats", "list", "sessions")),
+    Command("switch", "Switch project: /switch <name|id>, part of a name works", "cmd_switch", ("use", "select")),
+    Command("current", "Show the active project", "cmd_current", ("where",)),
+    Command("create", "Create a project: /create <name> [folder]", "cmd_create_command", ("newproject",)),
+    Command("rename", "Rename the active project: /rename <new name>", "cmd_rename"),
+    Command("keep", "Make the temporary project permanent", "cmd_keep"),
+    Command("end", "Deselect the active project", "cmd_end", ("close",)),
+    Command("delete", "Delete or archive a project: /delete [name|id]", "cmd_delete_command"),
+    Command("status", "Running and queued jobs", "cmd_status"),
+    Command("cancel", "Stop the current job (/cancel all also clears the queue)", "cmd_cancel_command", ("stop",)),
+    Command("history", "Show this project's saved turns", "cmd_history"),
+    Command("forget", "Remove one saved turn: /forget <n>", "cmd_forget"),
+    Command("clear", "Wipe this project's saved context", "cmd_clear", ("new",)),
+    Command("model", "Show or pin this project's model (/model auto to unpin)", "cmd_model_command"),
+    Command("setmodel", "Show or change the default models", "cmd_setmodel_command"),
+    Command("models", "List the models", "cmd_models"),
+    Command("agents", "List the agents", "cmd_agents"),
+    Command("google", "Google connection status and missing permissions", "cmd_google_command"),
+    Command("help", "How to use this bot", "cmd_help", ("start",)),
+)
+COMMAND_LOOKUP: dict[str, Command] = {n: c for c in COMMANDS for n in (c.name, *c.aliases)}
+
+
+def help_text() -> str:
+    lines = [HELP_INTRO, "", "**Commands**"]
+    for c in COMMANDS:
+        alias = f" (also {', '.join('/' + a for a in c.aliases)})" if c.aliases else ""
+        lines.append(f"- `/{c.name}`{alias}: {c.description}")
+    return "\n".join(lines)
+
+
+HELP_TEXT = help_text()
+
+
+def menu_commands() -> list[dict]:
+    """The setMyCommands payload: primary names only, in table order."""
+    return [{"command": c.name, "description": c.description[:256]} for c in COMMANDS][:100]
 
 
 class Harness:
@@ -128,23 +171,6 @@ class Harness:
 
     # --------------------------------------------------------------- commands
 
-    def format_projects(self) -> str:
-        sessions = db.list_sessions()
-        if not sessions:
-            return "No projects yet. Just send a request and I'll start one."
-        lines = ["**Projects**"]
-        for s in sessions[:30]:
-            tags = []
-            if s["is_active"]:
-                tags.append("active")
-            if s["is_temp"]:
-                tags.append("temp")
-            if s["id"] in self.current:
-                tags.append("running")
-            suffix = f" ({', '.join(tags)})" if tags else ""
-            lines.append(f"- `{s['id']}` **{s['name']}**{suffix}")
-        return "\n".join(lines)
-
     def format_status(self) -> str:
         if not self.current and not any(self.queues.values()):
             return "Nothing running."
@@ -157,60 +183,160 @@ class Harness:
         return "\n".join(lines)
 
     async def handle_command(self, text: str, msg_id: int | None) -> bool:
-        """Handle a slash command. Returns False when the text is not a known command."""
+        """Handle a slash command from the COMMANDS table. Returns False when the text is not a known command."""
         cmd, _, arg = text.partition(" ")
-        cmd = cmd.lower().split("@", 1)[0]
-        arg = arg.strip()
-        active = db.get_active_session()
-
-        if cmd in {"/start", "/help"}:
-            await self.say(HELP_TEXT)
-        elif cmd in {"/projects", "/chats", "/list", "/sessions"}:
-            await self.say(self.format_projects())
-        elif cmd in {"/use", "/select"}:
-            s = db.select_session(arg) if arg else None
-            await self.say(f"Switched to **{s['name']}** (`{s['id']}`)." if s else f"Project `{arg}` not found.\n\n{self.format_projects()}")
-        elif cmd in {"/create", "/newproject"}:
-            await self.cmd_create(arg)
-        elif cmd in {"/end", "/close"}:
-            ended = db.end_active_session()
-            await self.say(f"Deselected **{ended['name']}**. Your next request starts a temporary project." if ended else "No active project.")
-        elif cmd == "/rename":
-            if not active or not arg:
-                await self.say("Usage: `/rename <new name>` (renames the active project).")
-            else:
-                s = db.rename_session(active["id"], arg)
-                await self.say(f"Renamed to **{s['name']}**.")
-        elif cmd == "/keep":
-            if not active:
-                await self.say("No active project.")
-            else:
-                db.promote_session(active["id"])
-                await self.say(
-                    f"**{active['name']}** is now a permanent project. Its folder stays at {active['project_dir']}"
-                    f" (new `/create` projects go under {config.PROJECTS_ROOT})."
-                )
-        elif cmd == "/delete":
-            await self.cmd_delete(arg, active)
-        elif cmd == "/model":
-            await self.cmd_model(arg, active)
-        elif cmd == "/setmodel":
-            await self.cmd_setmodel(arg)
-        elif cmd == "/google":
-            await self.cmd_google()
-        elif cmd in {"/history", "/forget", "/clear", "/new"}:
-            await self.cmd_context(cmd, arg, active)
-        elif cmd == "/status":
-            await self.say(self.format_status())
-        elif cmd in {"/cancel", "/stop"}:
-            await self.cmd_cancel(arg, active)
-        elif cmd == "/models":
-            await self.say(describe_models())
-        elif cmd == "/agents":
-            await self.say(describe_agents())
-        else:
+        command = COMMAND_LOOKUP.get(cmd.lower().lstrip("/").split("@", 1)[0])
+        if command is None:
             return False
+        await getattr(self, command.handler)(arg.strip(), db.get_active_session(), msg_id)
         return True
+
+    async def cmd_help(self, arg: str, active: dict | None, msg_id: int | None) -> None:
+        await self.say(HELP_TEXT)
+
+    async def cmd_create_command(self, arg: str, active: dict | None, msg_id: int | None) -> None:
+        await self.cmd_create(arg)
+
+    async def cmd_end(self, arg: str, active: dict | None, msg_id: int | None) -> None:
+        ended = db.end_active_session()
+        await self.say(f"Deselected **{ended['name']}**. Your next request starts a temporary project." if ended else "No active project.")
+
+    async def cmd_rename(self, arg: str, active: dict | None, msg_id: int | None) -> None:
+        if not active or not arg:
+            await self.say("Usage: `/rename <new name>` (renames the active project).")
+            return
+        s = db.rename_session(active["id"], arg)
+        await self.say(f"Renamed to **{s['name']}**.")
+
+    async def cmd_keep(self, arg: str, active: dict | None, msg_id: int | None) -> None:
+        if not active:
+            await self.say("No active project.")
+            return
+        db.promote_session(active["id"])
+        await self.say(
+            f"**{active['name']}** is now a permanent project. Its folder stays at {active['project_dir']}"
+            f" (new `/create` projects go under {config.PROJECTS_ROOT})."
+        )
+
+    async def cmd_delete_command(self, arg: str, active: dict | None, msg_id: int | None) -> None:
+        await self.cmd_delete(arg, active)
+
+    async def cmd_model_command(self, arg: str, active: dict | None, msg_id: int | None) -> None:
+        await self.cmd_model(arg, active)
+
+    async def cmd_setmodel_command(self, arg: str, active: dict | None, msg_id: int | None) -> None:
+        await self.cmd_setmodel(arg)
+
+    async def cmd_google_command(self, arg: str, active: dict | None, msg_id: int | None) -> None:
+        await self.cmd_google()
+
+    async def cmd_history(self, arg: str, active: dict | None, msg_id: int | None) -> None:
+        await self.cmd_context("/history", arg, active)
+
+    async def cmd_forget(self, arg: str, active: dict | None, msg_id: int | None) -> None:
+        await self.cmd_context("/forget", arg, active)
+
+    async def cmd_clear(self, arg: str, active: dict | None, msg_id: int | None) -> None:
+        await self.cmd_context("/clear", arg, active)
+
+    async def cmd_status(self, arg: str, active: dict | None, msg_id: int | None) -> None:
+        await self.say(self.format_status())
+
+    async def cmd_cancel_command(self, arg: str, active: dict | None, msg_id: int | None) -> None:
+        await self.cmd_cancel(arg, active)
+
+    async def cmd_models(self, arg: str, active: dict | None, msg_id: int | None) -> None:
+        await self.say(describe_models())
+
+    async def cmd_agents(self, arg: str, active: dict | None, msg_id: int | None) -> None:
+        await self.say(describe_agents())
+
+    # ------------------------------------------------------- project switching
+
+    def job_summary(self, pid: str) -> str:
+        queued = len(self.queues.get(pid, ()))
+        running = pid in self.current
+        if running and queued:
+            return f"1 job running, {queued} queued"
+        if running:
+            return "1 job running"
+        return f"{queued} queued" if queued else "no jobs running"
+
+    def project_card(self, s: dict, head: str) -> str:
+        model = s.get("pinned_model") or "auto"
+        tags = " (temporary)" if s.get("is_temp") else ""
+        return f"{head} **{s['name']}** (`{s['id']}`){tags}\nFolder: {s['project_dir']}\nModel: {model} · {self.job_summary(s['id'])}"
+
+    def project_buttons(self, sessions: list[dict]) -> list[list[tuple[str, str]]]:
+        """Two buttons per row; ✅ active, ⏳ running, 🕓 temporary, 📦 archived. callback_data 'sw:<id>' (< 64 bytes)."""
+        buttons = []
+        for s in sessions[:40]:
+            mark = "✅ " if s.get("is_active") else "⏳ " if s["id"] in self.current else ""
+            tail = " 📦" if s.get("archived") else " 🕓" if s.get("is_temp") else ""
+            label = f"{mark}{s['name'][:28]}{tail}"
+            buttons.append((label, f"sw:{s['id']}"[:64]))
+        return [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+
+    async def show_project_buttons(self, text: str, include_archived: bool = False, sessions: list[dict] | None = None) -> None:
+        if sessions is None:
+            sessions = db.list_sessions(include_archived=include_archived)
+        if not sessions:
+            await self.say(f"{text}\nNo projects yet. Just send a request and I'll start one.".strip())
+            return
+        await self.ask(text, self.project_buttons(sessions))
+
+    async def cmd_projects(self, arg: str, active: dict | None, msg_id: int | None) -> None:
+        show_all = arg.lower() in ("all", "archived")
+        head = "**Projects**" + (" (including archived)" if show_all else "") + ". Tap one to switch."
+        legend = "✅ active · ⏳ running · 🕓 temporary" + (" · 📦 archived" if show_all else "")
+        await self.show_project_buttons(f"{head}\n{legend}", include_archived=show_all)
+
+    @staticmethod
+    def match_projects(query: str, sessions: list[dict]) -> list[dict]:
+        """Exact id, exact name, unique prefix (name or id), then substring of the name. Several hits = ambiguous."""
+        q = query.strip().lower()
+        if not q:
+            return []
+        for rule in (
+            lambda s: s["id"].lower() == q,
+            lambda s: s["name"].lower() == q,
+            lambda s: s["name"].lower().startswith(q) or s["id"].lower().startswith(q),
+            lambda s: q in s["name"].lower(),
+        ):
+            hits = [s for s in sessions if rule(s)]
+            if hits:
+                return hits
+        return []
+
+    async def switch_to(self, pid: str) -> str:
+        s = db.select_session(pid) if db.get_session(pid) else None
+        if not s:
+            return "That project no longer exists."
+        return self.project_card(db.get_session(s["id"]) or s, "Switched to")
+
+    async def cmd_switch(self, arg: str, active: dict | None, msg_id: int | None) -> None:
+        if not arg:
+            await self.show_project_buttons("Which project? Tap one to switch.")
+            return
+        hits = self.match_projects(arg, db.list_sessions(include_archived=True))
+        if len(hits) == 1:
+            await self.say(await self.switch_to(hits[0]["id"]))
+        elif hits:
+            await self.show_project_buttons(f"Several projects match `{arg}`. Tap the one you mean.", sessions=hits)
+        else:
+            await self.show_project_buttons(f"No project matches `{arg}`. Tap one to switch.")
+
+    async def cmd_current(self, arg: str, active: dict | None, msg_id: int | None) -> None:
+        if not active:
+            await self.say("No active project. Your next request starts a temporary one; `/switch` picks one.")
+            return
+        await self.say(self.project_card(active, "Active:"))
+
+    def handle_switch_choice(self, pid: str) -> tuple[str, str]:
+        if not db.get_session(pid):
+            return "Not found", "That project no longer exists."
+        s = db.select_session(pid)
+        return f"Switched to {s['name']}"[:180], self.project_card(db.get_session(pid) or s, "Switched to")
 
     async def cmd_google(self) -> None:
         info = google_auth.status()
@@ -251,7 +377,7 @@ class Harness:
 
     async def cmd_model(self, arg: str, active: dict | None) -> None:
         if not active:
-            await self.say("No active project. `/use` one first, or say `use opus` etc. inside a message for a one-off choice.")
+            await self.say("No active project. `/switch` to one first, or say `use opus` etc. inside a message for a one-off choice.")
             return
         choice = arg.strip().lower()
         if not choice:
@@ -338,7 +464,7 @@ class Harness:
 
     async def cmd_context(self, cmd: str, arg: str, active: dict | None) -> None:
         if not active:
-            await self.say("No active project. `/use` one first.")
+            await self.say("No active project. `/switch` to one first.")
             return
         if cmd == "/history":
             msgs = db.get_messages(active["id"], limit=50)
@@ -591,6 +717,8 @@ class Harness:
             toast, final = await self.handle_delete_choice(ident, action, msg_id)
         elif kind == "delw":
             toast, final = await self.handle_wipe_choice(ident, action)
+        elif kind == "sw":
+            toast, final = self.handle_switch_choice(ident)
         await self.client.answer_callback(cb.get("id", ""), toast)
         if final:
             await self.edit_quiet(msg_id, final)
@@ -638,7 +766,7 @@ class Harness:
             return "Cancelled", "Cancelled. Nothing was deleted."
         if action == "a":
             db.archive_session(pid)
-            return "Archived", f"📦 Archived **{project['name']}**. Its context is kept; `/use {project['id']}` restores it."
+            return "Archived", f"📦 Archived **{project['name']}**. Its context is kept; `/switch {project['id']}` restores it."
         count = db.count_messages(pid)
         await self.ask(
             f"⚠️ Also wipe the saved context of **{project['name']}** from SQLite?\n"
@@ -659,7 +787,7 @@ class Harness:
             return "Deleted", f"🗑 Deleted **{project['name']}** and wiped its saved context. Files on disk were not touched."
         if action == "n":
             db.archive_session(pid)
-            return "Archived", f"📦 Archived **{project['name']}** instead. Context kept; `/use {project['id']}` restores it."
+            return "Archived", f"📦 Archived **{project['name']}** instead. Context kept; `/switch {project['id']}` restores it."
         return "Cancelled", "Cancelled. Nothing was deleted."
 
     # ------------------------------------------------------------------ loop
@@ -670,9 +798,32 @@ class Harness:
         except Exception as exc:  # noqa: BLE001
             log(f"[callback error] {type(exc).__name__}: {exc}")
 
+    async def sync_commands(self) -> int:
+        """Make Telegram's menu list exactly COMMANDS. Never raises: a failure is logged and startup goes on."""
+        scopes = [{"type": "all_private_chats"}, {"type": "chat", "chat_id": self.chat_id}]
+        for scope in scopes:  # more specific stale lists (BotFather/OpenClaw) would override the default one
+            try:
+                await self.client.call("deleteMyCommands", {"scope": scope, "language_code": ""}, retries=1)
+            except Exception as exc:  # noqa: BLE001
+                log(f"[commands] deleteMyCommands {scope['type']} failed: {exc}")
+        count = 0
+        try:
+            commands = menu_commands()
+            await self.client.call("setMyCommands", {"commands": commands, "scope": {"type": "default"}, "language_code": ""}, retries=1)
+            count = len(commands)
+            log(f"[commands] registered {count} bot commands in the Telegram menu")
+        except Exception as exc:  # noqa: BLE001
+            log(f"[commands] setMyCommands failed: {exc}")
+        try:
+            await self.client.call("setChatMenuButton", {"chat_id": self.chat_id, "menu_button": {"type": "commands"}}, retries=1)
+        except Exception as exc:  # noqa: BLE001
+            log(f"[commands] setChatMenuButton failed: {exc}")
+        return count
+
     async def run(self) -> None:
         if self.approval_server is None:
             await self.start_approval_server()
+        await self.sync_commands()
         offset = read_offset()
         backoff = 1.0
         while True:

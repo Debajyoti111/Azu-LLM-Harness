@@ -20,6 +20,7 @@ class FakeTelegram:
         self.updates: list[dict] = []
         self.sent: list[dict] = []
         self.edits: list[dict] = []
+        self.calls: list[tuple[str, dict]] = []  # every Bot API call except getUpdates
         self.next_id = 100
         self.lock = threading.Lock()
         fake = self
@@ -30,6 +31,8 @@ class FakeTelegram:
                 method = self.path.rsplit("/", 1)[-1]
                 result: object = True
                 with fake.lock:
+                    if method != "getUpdates":
+                        fake.calls.append((method, body))
                     if method == "getUpdates":
                         offset = body.get("offset", 0)
                         result = [u for u in fake.updates if u["update_id"] >= offset]

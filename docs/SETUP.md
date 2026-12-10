@@ -146,7 +146,8 @@ To stop everything (bridge, OpenClaw gateway if running, and Ollama):
 
 First-run checks, in your Telegram chat with the bot:
 
-- `/help` lists all commands.
+- `/help` lists all commands. The bot's menu button (☰ / `/` next to the message box) shows the same list: the bridge registers it with Telegram on every start, replacing any list set earlier in BotFather or by OpenClaw, so do not edit the command list in BotFather.
+- `/projects` shows one button per project (✅ active, ⏳ running, 🕓 temporary); tap one to switch. `/projects all` includes archived ones. `/switch <name>` accepts an id, a name, or a unique part of a name, and offers buttons when several match. `/current` (or `/where`) shows the active project, its folder, pinned model and jobs. `/use` still works as an alias of `/switch`.
 - `/google` shows whether Google is connected (it will say not logged in until step 8).
 - `/models` shows the model setup and `/agents` lists the registered agents.
 

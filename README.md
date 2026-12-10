@@ -41,7 +41,7 @@ orchestrator.py thin CLI shim for harness.orchestrator (the OpenClaw skill calls
 Runtime state stays at the repo root: `.env`, `agents.json`, `harness.db` and `.harness/`.
 
 ## Files
-- `harness/telegram_bridge.py` — async Telegram front end (commands, per-project job queues, live progress, `/cancel`).
+- `harness/telegram_bridge.py` — async Telegram front end (per-project job queues, live progress, `/cancel`). One `COMMANDS` table drives the dispatcher, `/help` and the Telegram menu, which is re-registered with `setMyCommands` on every start. `/projects` has tap-to-switch buttons, `/switch` matches part of a name, and `/current` shows the active project.
 - `harness/engine.py` — project resolution, temp projects and naming, running a turn with fallback.
 - `harness/router.py` — `use X` overrides, keyword heuristics, Ollama classifier.
 - `harness/workers.py` — streaming workers for Claude Code, Antigravity, Ollama and custom CLI agents.

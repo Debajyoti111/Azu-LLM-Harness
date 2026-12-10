@@ -236,7 +236,7 @@ def rename_session(session_id: str, new_name: str, auto: bool = False, db_path: 
 
 
 def archive_session(session_id: str, db_path: Path | None = None) -> dict | None:
-    """Hide a project from /projects but keep its context. /use brings it back."""
+    """Hide a project from /projects but keep its context. /switch brings it back."""
     init_db(db_path)
     with get_connection(db_path) as conn:
         conn.execute("UPDATE sessions SET archived = 1, is_active = 0 WHERE id = ?;", (session_id,))
