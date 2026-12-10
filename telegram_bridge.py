@@ -1,7 +1,9 @@
 """Lightweight Telegram polling bridge that routes messages directly through orchestrator.py."""
 
+import html
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -32,17 +34,38 @@ def tg_request(token: str, method: str, payload: dict | None = None, timeout: in
         return json.loads(resp.read().decode("utf-8"))
 
 
+def format_telegram_html(text: str) -> str:
+    """Convert common Markdown into clean, readable Telegram HTML."""
+    escaped = html.escape(text)
+    escaped = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", escaped)
+    escaped = re.sub(r"\*\*([^*\n]+)\*\*", r"<b>\1</b>", escaped)
+    escaped = re.sub(r"(?m)^#{1,6}\s+(.+)$", r"<b>\1</b>", escaped)
+    escaped = re.sub(r"(?m)^[-*]\s+", "• ", escaped)
+    return escaped
+
+
 def send_telegram(token: str, chat_id: str, text: str) -> None:
-    """Send a reply to Telegram, splitting if longer than Telegram's 4096-char limit."""
+    """Send a formatted HTML reply to Telegram, falling back to plain text if needed."""
     clean = (text or "(empty response)").strip()
     for start in range(0, len(clean), TG_CHUNK_LIMIT):
-        tg_request(token, "sendMessage", {"chat_id": chat_id, "text": clean[start : start + TG_CHUNK_LIMIT]})
+        chunk = clean[start : start + TG_CHUNK_LIMIT]
+        try:
+            tg_request(
+                token,
+                "sendMessage",
+                {"chat_id": chat_id, "text": format_telegram_html(chunk), "parse_mode": "HTML"},
+            )
+        except urllib.error.HTTPError:
+            tg_request(token, "sendMessage", {"chat_id": chat_id, "text": chunk})
 
 
-def run_orchestrator(prompt: str, project_dir: str) -> str:
-    """Invoke orchestrator.py and return routing metadata + worker output."""
+def run_orchestrator(prompt: str, project_dir: str, force: str | None = None) -> tuple[int, str, str]:
+    """Invoke orchestrator.py and return (returncode, route_info, output)."""
+    cmd = [sys.executable, str(BASE_DIR / "orchestrator.py"), prompt, "--project", project_dir, "--unattended"]
+    if force:
+        cmd.extend(["--force", force])
     proc = subprocess.run(
-        [sys.executable, str(BASE_DIR / "orchestrator.py"), prompt, "--project", project_dir, "--unattended"],
+        cmd,
         cwd=str(BASE_DIR),
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -50,11 +73,17 @@ def run_orchestrator(prompt: str, project_dir: str) -> str:
         timeout=300,
         check=False,
     )
-    route_info = proc.stderr.strip()
-    output = proc.stdout.strip()
-    if proc.returncode != 0:
-        return f"{route_info}\n[Error {proc.returncode}] {output}".strip()
-    return f"{route_info}\n\n{output}".strip() if route_info else output
+    return proc.returncode, proc.stderr.strip(), proc.stdout.strip()
+
+
+def format_reply(route_info: str, output: str, returncode: int) -> str:
+    """Format router metadata and worker output cleanly for Telegram."""
+    header = " | ".join(line.strip("[]") for line in route_info.splitlines() if line.strip())
+    if returncode != 0:
+        return f"**Error ({returncode}):** {output}\n\n`{header}`".strip()
+    if header:
+        return f"**{header}**\n\n{output}".strip()
+    return output
 
 
 def main() -> int:
@@ -66,6 +95,7 @@ def main() -> int:
 
     print(f"Telegram bridge listening (allowed chat_id={allowed_chat_id}, project={DEFAULT_PROJECT})...")
     offset = 0
+    pending_reroute: str | None = None
 
     while True:
         try:
@@ -82,13 +112,36 @@ def main() -> int:
                     send_telegram(
                         token,
                         chat_id,
-                        "LLM Orchestrator ready. Send any task (or prefix with 'use sonnet', 'use haiku', 'use opus', 'use local', 'use hydrogen').",
+                        "LLM Orchestrator ready. Send any task (or prefix with `use sonnet`, `use haiku`, `use opus`, `use local`, `use hydrogen`).",
                     )
                     continue
 
+                if pending_reroute and text.lower() in {"yes", "y", "ok", "reroute", "claude", "antigravity"}:
+                    target = "antigravity" if text.lower() == "antigravity" else "claude"
+                    tg_request(token, "sendChatAction", {"chat_id": chat_id, "action": "typing"})
+                    code, route_info, output = run_orchestrator(pending_reroute, DEFAULT_PROJECT, force=target)
+                    pending_reroute = None
+                    send_telegram(token, chat_id, format_reply(route_info, output, code))
+                    continue
+
+                if pending_reroute and text.lower() in {"no", "n", "cancel"}:
+                    pending_reroute = None
+                    send_telegram(token, chat_id, "Cancelled reroute.")
+                    continue
+
                 tg_request(token, "sendChatAction", {"chat_id": chat_id, "action": "typing"})
-                reply = run_orchestrator(text, DEFAULT_PROJECT)
-                send_telegram(token, chat_id, reply)
+                code, route_info, output = run_orchestrator(text, DEFAULT_PROJECT)
+
+                if "unable to access" in output.lower() or "scope guard" in route_info.lower():
+                    pending_reroute = text
+                    send_telegram(
+                        token,
+                        chat_id,
+                        f"{output}\n\nReply **yes** to reroute to Claude (or **antigravity** / **no**).",
+                    )
+                    continue
+
+                send_telegram(token, chat_id, format_reply(route_info, output, code))
         except urllib.error.URLError as exc:
             print(f"[Telegram network error] {exc}", file=sys.stderr)
             time.sleep(5)
