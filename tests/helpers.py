@@ -12,6 +12,7 @@ if str(ROOT) not in sys.path:
 _TMP = Path(tempfile.mkdtemp(prefix="harness-test-"))
 WORKSPACE = _TMP / "workspace"
 WORKSPACE.mkdir()
+os.environ["HARNESS_PROJECTS_ROOT"] = str(WORKSPACE)  # never the real E:\ drive
 os.environ["ALLOWED_UNATTENDED_ROOT"] = str(WORKSPACE)
 os.environ["SCRATCH_ROOT"] = str(WORKSPACE / "_harness_tmp")
 os.environ["OLLAMA_URL"] = "http://127.0.0.1:9/api/chat"  # discard port: always refused
@@ -22,7 +23,9 @@ for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "ALERT_WEBHOOK_URL", "ALER
 
 from harness import config  # noqa: E402  (must import after env is set)
 
+config.PROJECTS_ROOT = WORKSPACE.resolve()
 config.ALLOWED_ROOT = WORKSPACE.resolve()
+config.DEFAULT_PROJECT_DIR = WORKSPACE.resolve()
 config.SCRATCH_ROOT = (WORKSPACE / "_harness_tmp").resolve()
 config.AGENTS_FILE = _TMP / "agents.json"
 config.OLLAMA_URL = os.environ["OLLAMA_URL"]

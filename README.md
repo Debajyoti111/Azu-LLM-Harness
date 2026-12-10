@@ -7,6 +7,7 @@ See [docs/DESIGN.md](docs/DESIGN.md) for how it works and [docs/AUDIT.md](docs/A
 ## Quick start (Telegram)
 
 1. Copy `.env.example` to `.env` and set `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` (and ideally `TELEGRAM_USER_ID`).
+   Projects live under `HARNESS_PROJECTS_ROOT` (default `E:\Personal_Projects`): `/create <name>` makes `<root>\<name>` and temp projects go to `<root>\_harness_tmp`. Agents may work there without approval; set `ALLOWED_UNATTENDED_ROOT` only if you want a narrower (or different) unattended root.
 2. `.\scripts\start-orchestrator.ps1` (starts Ollama and the bridge; add `-WithOpenClaw` only if OpenClaw uses a different bot).
 3. Message the bot: `fix the failing tests in E:\Personal_Projects\my-app`, `use opus review the auth design`, or just `build me a CLI that renames photos by date`. Send `/help` for commands.
 

@@ -173,7 +173,9 @@ def outside_allowed_root(tool_name: str, tool_input: object, cwd: str = "") -> s
     Checks every path-like argument for any tool (reads included) and scans Bash commands for
     absolute/home paths (best effort: a shell can always build a path at run time).
     """
-    root = os.environ.get("ALLOWED_UNATTENDED_ROOT", r"E:\Personal_Projects")
+    root = (os.environ.get("ALLOWED_UNATTENDED_ROOT", "").strip()
+            or os.environ.get("HARNESS_PROJECTS_ROOT", "").strip()
+            or r"E:\Personal_Projects")
     try:
         root = str(Path(root).resolve()) if Path(root).is_absolute() and os.name != "nt" else root
     except OSError:

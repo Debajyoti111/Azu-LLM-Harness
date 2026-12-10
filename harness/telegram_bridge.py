@@ -22,6 +22,26 @@ from harness import config, db, approvals, engine, router, workers
 from harness.telegram_api import LiveMessage, TelegramClient, TelegramError
 
 STATE_DIR = config.BASE_DIR / ".harness"
+
+_UNSAFE_FOLDER_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def project_folder_for(name: str) -> tuple[Path | None, str]:
+    """Folder for `/create <name>`: PROJECTS_ROOT/<name>. Returns (None, reason) when the name is unsafe."""
+    raw = name.strip()
+    if not raw or ".." in raw or "/" in raw or "\\" in raw or ":" in raw:
+        return None, f"`{name}` can't be used as a folder name under {config.PROJECTS_ROOT} (no `..`, slashes or drive letters)."
+    folder_name = _UNSAFE_FOLDER_CHARS.sub("-", raw).strip(" .")
+    if not folder_name:
+        return None, f"`{name}` can't be used as a folder name."
+    folder = (config.PROJECTS_ROOT / folder_name).resolve()
+    try:
+        rel = folder.relative_to(config.PROJECTS_ROOT)
+    except ValueError:
+        rel = None
+    if rel is None or len(rel.parts) != 1:
+        return None, f"`{name}` would land outside {config.PROJECTS_ROOT}."
+    return folder, ""
 OFFSET_FILE = STATE_DIR / "telegram_offset"
 
 HELP_TEXT = """**One chat for all your agents.** Just type a request.
@@ -163,7 +183,10 @@ class Harness:
                 await self.say("No active project.")
             else:
                 db.promote_session(active["id"])
-                await self.say(f"**{active['name']}** is now a permanent project. Its folder stays at {active['project_dir']}.")
+                await self.say(
+                    f"**{active['name']}** is now a permanent project. Its folder stays at {active['project_dir']}"
+                    f" (new `/create` projects go under {config.PROJECTS_ROOT})."
+                )
         elif cmd == "/delete":
             await self.cmd_delete(arg, active)
         elif cmd == "/model":
@@ -274,8 +297,11 @@ class Harness:
         if match and re.match(r"^(?:[A-Za-z]:\\|/)", match.group(2)):
             name, folder = match.group(1), Path(match.group(2).strip())
         if folder is None:
-            guess = config.ALLOWED_ROOT / name
-            folder = guess if guess.is_dir() else config.DEFAULT_PROJECT_DIR
+            folder, problem = project_folder_for(name)
+            if folder is None:
+                await self.say(problem)
+                return
+            folder.mkdir(parents=True, exist_ok=True)
         if not folder.is_dir():
             await self.say(f"Folder not found: {folder}")
             return

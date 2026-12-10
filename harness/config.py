@@ -43,10 +43,18 @@ GEMINI_LIGHT_MODEL = _env("GEMINI_LIGHT_MODEL", "gemini-3.5-flash-lite")
 GEMINI_HYDROGEN_MODEL = _env("GEMINI_HYDROGEN_MODEL", "gemini-4-hydrogen")
 
 # --- Workspace scope ---
-ALLOWED_ROOT = Path(_env("ALLOWED_UNATTENDED_ROOT", r"E:\Personal_Projects")).resolve()
-DEFAULT_PROJECT_DIR = Path(_env("DEFAULT_PROJECT_DIR", str(ALLOWED_ROOT))).resolve()
+# Where new projects (/create <name>) and temp projects get their folders.
+PROJECTS_ROOT = Path(_env("HARNESS_PROJECTS_ROOT", r"E:\Personal_Projects")).resolve()
+# Agents may work unattended only under this root. Defaults to PROJECTS_ROOT; set
+# ALLOWED_UNATTENDED_ROOT only to narrow (or otherwise override) it.
+ALLOWED_ROOT = Path(_env("ALLOWED_UNATTENDED_ROOT", str(PROJECTS_ROOT))).resolve()
+# The Claude Code hook and the Antigravity worker read the root from the environment (they
+# do not import this module), so publish the effective value for every child process.
+if not os.environ.get("ALLOWED_UNATTENDED_ROOT", "").strip():
+    os.environ["ALLOWED_UNATTENDED_ROOT"] = str(ALLOWED_ROOT)
+DEFAULT_PROJECT_DIR = Path(_env("DEFAULT_PROJECT_DIR", str(PROJECTS_ROOT))).resolve()
 # Temporary projects get their own scratch folder so agents never write into a random place.
-SCRATCH_ROOT = Path(_env("SCRATCH_ROOT", str(ALLOWED_ROOT / "_harness_tmp"))).resolve()
+SCRATCH_ROOT = Path(_env("SCRATCH_ROOT", str(PROJECTS_ROOT / "_harness_tmp"))).resolve()
 
 # --- Job limits ---
 JOB_TIMEOUT_S = _env_int("JOB_TIMEOUT_S", 1800)
