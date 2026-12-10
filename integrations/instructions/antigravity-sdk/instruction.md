@@ -15,7 +15,7 @@ python -c "import google.antigravity; print('OK')"
 ```
 Expected: Python `3.12.10` and `OK`.
 
-*(If `python` still opens the Windows Store alias, disable **App execution aliases** for `python.exe` in Windows Settings, or call `C:\Users\debaj\AppData\Local\Programs\Python\Python312\python.exe` directly.)*
+*(If `python` still opens the Windows Store alias, disable **App execution aliases** for `python.exe` in Windows Settings, or call `%LOCALAPPDATA%\Programs\Python\Python312\python.exe` directly.)*
 
 ## 2. Test Antigravity Worker via Orchestrator
 ```powershell

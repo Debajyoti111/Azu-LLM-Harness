@@ -6,8 +6,12 @@ Agents can read your mail, calendar and Drive, and (after you tap Allow in Teleg
 
 1. **Google Cloud project** (free) at console.cloud.google.com.
 2. **Enable three APIs** in it: Gmail API, Google Calendar API, Google Drive API.
-3. **OAuth consent screen**: user type *External*, add your own Google account as a *Test user*, then **Publish app** (move it to "In production"). A published app stays unverified but works for you, and refresh tokens no longer expire after 7 days as they do in Testing mode.
-4. **OAuth client ID** of type *Desktop app*. Download the JSON and save it as `client_secret.json` in the repo root (git-ignored; never commit it). To keep it elsewhere set `GOOGLE_CLIENT_SECRET_FILE`.
+3. **Google Auth Platform** (console menu: *APIs & Services > OAuth consent screen*, or search "Google Auth Platform"). Do not publish the app; leave it in Testing. Publishing with these restricted scopes (`gmail.readonly`, `drive.readonly`) makes Google require a homepage, a privacy policy and a verified domain, which a personal setup does not have.
+   - **Branding**: app name, user support email, developer contact email. Nothing else is needed.
+   - **Audience**: User type *External*. Keep *Publishing status* = *Testing*. Under *Test users* add your own Google account; only listed accounts can sign in.
+   - **Data access**: nothing to add by hand. The login requests the scopes itself.
+   - **Clients**: *Create client*, application type *Desktop app*, create, then *Download JSON*.
+4. Save that JSON as `client_secret.json` in the repo root (git-ignored; never commit it). To keep it elsewhere set `GOOGLE_CLIENT_SECRET_FILE`.
 5. **Log in** (opens your browser):
    ```powershell
    python -m harness.google_auth login
@@ -15,7 +19,7 @@ Agents can read your mail, calendar and Drive, and (after you tap Allow in Teleg
    Google shows "Google hasn't verified this app". Click **Advanced**, then **Go to <app name> (unsafe)**, and grant the requested access. The refresh token is stored in `.harness/google_token.json` (git-ignored). It also keeps a copy of the client id and secret so refreshes work without `client_secret.json`. On Windows the file is protected only by your user folder's normal permissions, so keep the repo on a drive only you use.
 6. Check: `python -m harness.google_auth status`, or send `/google` in Telegram (shows the account and granted scopes).
 
-If the token expires or access is revoked, tools answer with "run `python -m harness.google_auth login`"; run it again. `python -m harness.google_auth logout` deletes the local token file only (to revoke access at Google, use myaccount.google.com/permissions).
+**Testing mode expires the login after 7 days.** Google invalidates the refresh token of an unpublished (Testing) app after a week. When that happens, tools and `/google` tell you to run `python -m harness.google_auth login` again; it takes about 20 seconds. Publishing is possible but only worthwhile if you have your own homepage and privacy-policy pages and a verified domain. The same re-login applies if access is revoked. `python -m harness.google_auth logout` deletes the local token file only (to revoke access at Google, use myaccount.google.com/permissions).
 
 ## Scopes (exactly these)
 

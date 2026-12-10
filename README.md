@@ -6,6 +6,8 @@ See [docs/DESIGN.md](docs/DESIGN.md) for how it works and [docs/AUDIT.md](docs/A
 
 ## Quick start (Telegram)
 
+**New machine? Follow [docs/SETUP.md](docs/SETUP.md)** for the complete, ordered setup (install, bot, `.env`, auth, run, Google, troubleshooting). Short version:
+
 1. Copy `.env.example` to `.env` and set `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` (and ideally `TELEGRAM_USER_ID`).
    Projects live under `HARNESS_PROJECTS_ROOT` (default `E:\Personal_Projects`): `/create <name>` makes `<root>\<name>` and temp projects go to `<root>\_harness_tmp`. Agents may work there without approval; set `ALLOWED_UNATTENDED_ROOT` only if you want a narrower (or different) unattended root.
 2. `.\scripts\start-orchestrator.ps1` (starts Ollama and the bridge; add `-WithOpenClaw` only if OpenClaw uses a different bot).
@@ -51,7 +53,9 @@ Runtime state stays at the repo root: `.env`, `agents.json`, `harness.db` and `.
 - `harness/orchestrator.py` — command-line entry point; `orchestrator.py` at the root forwards to it.
 - `scripts/install.ps1` — Installs Claude Code, OpenClaw, Antigravity Python SDK, and pulls the local router model (`qwen2.5-coder:7b`).
 
-## Setup Steps
+## Setup Steps (older walkthrough, includes OpenClaw)
+
+The current ordered guide is [docs/SETUP.md](docs/SETUP.md); this section is kept for the optional OpenClaw route.
 
 1. **Install prerequisites** (if missing):
    - Node.js 24+ (or 18+)
@@ -68,7 +72,7 @@ Runtime state stays at the repo root: `.env`, `agents.json`, `harness.db` and `.
    ```powershell
    claude
    ```
-   Follow the prompts to sign in to Claude Code. Ensure Antigravity (`agy`) is authenticated on your machine.
+   Follow the prompts to sign in to Claude Code. For Gemini (Antigravity), set `GEMINI_API_KEY` in `.env`.
 
 4. **Test the local Python router directly:**
    ```powershell
@@ -105,4 +109,4 @@ Runtime state stays at the repo root: `.env`, `agents.json`, `harness.db` and `.
 - **Models.** Default is auto routing. `/model <opus|sonnet|haiku|hydrogen|flash-lite|local|claude|antigravity|agent>` pins the active project, `/model auto` unpins. `/setmodel` lists and changes the default model ids used by auto routing. A pinned model is always used; if it hits a usage limit or fails you get a warning and the next safest option runs.
 - **Fallbacks.** A usage limit on Claude skips the other Claude models (same account) and goes to Gemini. Tool-using agents that already edited files are only replaced on a limit, and the next agent is told to check the current state first.
 - **Deleting.** `/delete [name|id]` (refused while the project has running or queued jobs) asks *Delete / Archive / Cancel*; choosing Delete asks again before wiping the project's saved context in SQLite (or archives it instead, keeping context). Files on disk are never touched.
-- **Web.** Claude Code has `WebSearch`/`WebFetch`; the local model has `web_search` and `fetch_url` (public hosts only, redirects re-checked). Gmail, Calendar and Drive are not built yet: see [docs/GOOGLE_SETUP.md](docs/GOOGLE_SETUP.md).
+- **Web.** Claude Code has `WebSearch`/`WebFetch`; the local model has `web_search` and `fetch_url` (public hosts only, redirects re-checked). Gmail, Calendar and Drive tools are optional: see [docs/GOOGLE_SETUP.md](docs/GOOGLE_SETUP.md).
