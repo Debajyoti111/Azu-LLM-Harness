@@ -26,12 +26,24 @@ $gwUp = Test-NetConnection -ComputerName 127.0.0.1 -Port 18789 -InformationLevel
 if ($gwUp) {
     Write-Host "OpenClaw Gateway is already running on http://127.0.0.1:18789"
 } else {
-    Start-Process -FilePath "openclaw" -ArgumentList "gateway", "run" -WindowStyle Hidden
-    Start-Sleep -Seconds 3
-    $gwReady = Test-NetConnection -ComputerName 127.0.0.1 -Port 18789 -InformationLevel Quiet -WarningAction SilentlyContinue
+    $openclawEntry = Join-Path $env:APPDATA "npm\node_modules\openclaw\dist\index.js"
+    if (Test-Path $openclawEntry) {
+        Start-Process -FilePath "node" -ArgumentList "`"$openclawEntry`"", "gateway", "run", "--port", "18789" -WindowStyle Hidden
+    } else {
+        Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "openclaw gateway run --port 18789" -WindowStyle Hidden
+    }
+
+    $gwReady = $false
+    for ($i = 0; $i -lt 15; $i++) {
+        Start-Sleep -Seconds 1
+        if (Test-NetConnection -ComputerName 127.0.0.1 -Port 18789 -InformationLevel Quiet -WarningAction SilentlyContinue) {
+            $gwReady = $true
+            break
+        }
+    }
     if ($gwReady) {
         Write-Host "Started OpenClaw Gateway on http://127.0.0.1:18789"
     } else {
-        Write-Warning "OpenClaw Gateway did not bind to 127.0.0.1:18789 yet. Check ~\.openclaw\tmp\openclaw logs."
+        Write-Warning "OpenClaw Gateway did not bind to 127.0.0.1:18789 within 15s. Check ~\.openclaw\tmp\openclaw logs."
     }
 }
