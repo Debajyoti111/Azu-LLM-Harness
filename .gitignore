@@ -11,3 +11,7 @@ venv/
 
 # OpenClaw local config with tokens
 openclaw/openclaw.json
+
+# Shared cross-model session history
+session_history.json
+

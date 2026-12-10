@@ -46,16 +46,22 @@ TIER_POLICY: dict[str, tuple[str, str, str]] = {
 ROUTER_SYSTEM_PROMPT = """You are a cost-aware 3-tier task router. Classify the user's request and return ONLY valid JSON:
 {"tier": "light" | "standard" | "heavy", "provider": "local" | "claude" | "antigravity", "reason": "<short reason>"}
 
+CRITICAL: "local" is ONLY for pure offline Q&A or simple text generation with NO tools, files, directories, commands, or web access.
+Any task involving creating/reading/editing files or folders, running commands, web search, or URLs MUST use "claude" or "antigravity", NEVER "local".
+
 Tier rules (strictly use the lightest tier that fits):
-- "light": Summarizing local files/folders, simple text generation, quick Q&A, or small single-file edits.
-  - Use provider "local" ONLY for pure Q&A, text generation, or simple local file inspection.
-  - Use provider "claude" (Haiku) or "antigravity" (Flash-Lite) for web lookups, setup guides, external docs, or shell/git commands.
-  - NEVER pick "heavy" or "standard" for summarizing, text generation, or simple data analysis.
-- "standard": ALL multi-file implementation tasks — writing features, coding, bug fixes, writing tests, or routine refactors.
+- "light": Pure Q&A ("local"), OR summarizing/creating/reading files or folders, web search, setup guides ("claude" Haiku / "antigravity" Flash-Lite).
+  - NEVER pick "heavy" or "standard" for summarizing, text generation, web search, or simple directory/file tasks.
+- "standard": ALL implementation tasks — writing features, coding, bug fixes, writing tests, or routine refactors.
   - Use provider "claude" (Sonnet) or "antigravity" (Gemini Hydrogen).
 - "heavy": ONLY heavy architecture/design reviews, security auditing, implementation reviews, and design improvement proposals.
   - NEVER pick "heavy" (Claude Opus) for implementation tasks; implementation ALWAYS goes to "standard" (Sonnet / Gemini Hydrogen).
 """
+
+NEEDS_ACTION_PATTERN = re.compile(
+    r"(?:\b(?:file|files|folder|directory|dir|repo|repository|codebase|project|workspace|create|mkdir|delete|edit|write|read|list|search|google|web|internet|current|latest|today|price|market|weather|news|fetch|url|website|run|execute|git|commit|test)\b|https?://|[a-z]:\\)",
+    re.I,
+)
 
 CLAUDE_LIMIT_MARKERS = ("rate limit", "usage limit", "limit reached", "quota", "429", "too many requests")
 
@@ -146,6 +152,8 @@ def route_task(task: str, model: str) -> tuple[str, str, str]:
             tier = "light"
         if provider not in {"local", "claude", "antigravity"}:
             provider = TIER_POLICY[tier][0]
+        if provider == "local" and NEEDS_ACTION_PATTERN.search(task):
+            provider = "claude"
         return tier, provider, str(parsed.get("reason", ""))
     except json.JSONDecodeError:
         return "light", "local", "Router returned non-JSON; falling back to local."
@@ -260,7 +268,14 @@ def run_claude(task: str, project_dir: Path, unattended: bool, model_alias: str)
 
     cmd = [claude_bin, "-p", task, "--model", model_alias, "--output-format", "json"]
     if unattended:
-        cmd.extend(["--permission-mode", "dontAsk", "--allowedTools", "Read,Glob,Grep,Bash,Edit,Write"])
+        cmd.extend(
+            [
+                "--permission-mode",
+                "dontAsk",
+                "--allowedTools",
+                "Read,Glob,Grep,Bash,Edit,Write,WebSearch,WebFetch",
+            ]
+        )
 
     result = subprocess.run(
         cmd,
@@ -320,6 +335,84 @@ async def run_antigravity(task: str, project_dir: Path, model_name: str) -> str:
 
 
 ALLOWED_UNATTENDED_ROOT = Path(os.environ.get("ALLOWED_UNATTENDED_ROOT", r"E:\Personal_Projects")).resolve()
+SESSION_FILE = Path(__file__).resolve().parent / "session_history.json"
+MAX_HISTORY_TURNS = 8
+MAX_HISTORY_CHARS = 6000
+
+
+def load_session_history() -> list[dict[str, str]]:
+    """Load recent cross-model conversation turns from disk."""
+    if not SESSION_FILE.is_file():
+        return []
+    try:
+        data = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (json.JSONDecodeError, OSError):
+        return []
+
+
+def append_session_turn(provider: str, model: str, prompt: str, response: str) -> None:
+    """Persist a completed turn so the next model keeps conversation context."""
+    history = load_session_history()
+    history.append(
+        {
+            "provider": provider,
+            "model": model,
+            "prompt": prompt[:1000],
+            "response": response[:2000],
+        }
+    )
+    SESSION_FILE.write_text(json.dumps(history[-MAX_HISTORY_TURNS:], indent=2), encoding="utf-8")
+
+
+def clear_session_history() -> None:
+    """Delete shared cross-model conversation history."""
+    if SESSION_FILE.is_file():
+        SESSION_FILE.unlink()
+
+
+def delete_session_turn(index_one_based: int) -> bool:
+    """Delete a specific 1-based turn from shared history; return True if removed."""
+    history = load_session_history()
+    idx = index_one_based - 1
+    if idx < 0 or idx >= len(history):
+        return False
+    history.pop(idx)
+    SESSION_FILE.write_text(json.dumps(history, indent=2), encoding="utf-8")
+    return True
+
+
+def format_session_summary() -> str:
+    """Return a numbered summary of stored cross-model context turns."""
+    history = load_session_history()
+    if not history:
+        return "Shared context is empty."
+    lines = ["**Shared Context Turns:**"]
+    for i, turn in enumerate(history, start=1):
+        lines.append(f"{i}. [{turn.get('provider')}/{turn.get('model')}] {turn.get('prompt', '')[:80]}")
+    lines.append("\nUse `/forget <number>` to delete one turn or `/new` to clear all.")
+    return "\n".join(lines)
+
+
+def format_prompt_with_history(task: str) -> str:
+    """Prepend compact shared conversation history when present."""
+    history = load_session_history()
+    if not history:
+        return task
+    lines: list[str] = ["<conversation_history>"]
+    total = 0
+    for turn in history[-MAX_HISTORY_TURNS:]:
+        entry = (
+            f"User: {turn.get('prompt', '')}\n"
+            f"Assistant ({turn.get('provider', '')}/{turn.get('model', '')}): {turn.get('response', '')}"
+        )
+        if total + len(entry) > MAX_HISTORY_CHARS:
+            break
+        lines.append(entry)
+        total += len(entry)
+    lines.append("</conversation_history>\n")
+    lines.append(f"Current request: {task}")
+    return "\n".join(lines)
 
 
 def is_within_allowed_root(project_dir: Path) -> bool:
@@ -347,7 +440,24 @@ def main() -> int:
     parser.add_argument("--claude-model", help="Explicit Claude model alias/name (overrides tier default).")
     parser.add_argument("--gemini-model", help="Explicit Gemini model name (overrides tier default).")
     parser.add_argument("--unattended", action="store_true", help="Pass --permission-mode dontAsk + --allowedTools to Claude Code.")
+    parser.add_argument("--new", action="store_true", help="Clear shared cross-model conversation history before running.")
     args = parser.parse_args()
+
+    if args.new or args.task.strip().lower() in {"/new", "/clear"}:
+        clear_session_history()
+        print("Started a new session (history cleared).")
+        return 0
+
+    task_stripped = args.task.strip()
+    if task_stripped.lower() == "/history":
+        print(format_session_summary())
+        return 0
+
+    forget_match = re.match(r"^/(?:forget|delete)\s+(\d+)$", task_stripped, re.I)
+    if forget_match:
+        num = int(forget_match.group(1))
+        print(f"Deleted turn {num}." if delete_session_turn(num) else f"Turn {num} not found.")
+        return 0
 
     project_dir = Path(args.project).resolve()
     if not project_dir.is_dir():
@@ -378,15 +488,17 @@ def main() -> int:
     _, default_claude, default_gemini = TIER_POLICY[tier]
     claude_model = args.claude_model or prompt_override.get("claude_model") or default_claude
     gemini_model = args.gemini_model or prompt_override.get("gemini_model") or default_gemini
+    contextual_task = format_prompt_with_history(args.task)
 
     print(f"[Router -> tier={tier}, provider={provider}] {reason}", file=sys.stderr, flush=True)
 
     if provider == "local":
         try:
-            reply = run_local(args.task, args.model, project_dir)
+            reply = run_local(contextual_task, args.model, project_dir)
             low = reply.lower()
-            if any(m in low for m in ("unable to access", "cannot access", "insufficient data", "no instant results")):
+            if any(m in low for m in ("unable to access", "cannot access", "can't perform", "insufficient data", "no instant results")):
                 raise RuntimeError("Local model lacks workspace or web search data")
+            append_session_turn("local", args.model, args.task, reply)
             print(reply)
             return 0
         except Exception as exc:
@@ -404,18 +516,33 @@ def main() -> int:
     if provider == "claude":
         try:
             print(f"[Claude model -> {claude_model}]", file=sys.stderr, flush=True)
-            print(run_claude(args.task, project_dir, use_unattended, claude_model))
+            reply = run_claude(contextual_task, project_dir, use_unattended, claude_model)
+            append_session_turn("claude", claude_model, args.task, reply)
+            print(reply)
             return 0
         except RuntimeError as exc:
             if not is_claude_limit_error(exc):
                 raise
             print(f"[Fallback -> antigravity ({gemini_model})] Claude limit reached: {exc}", file=sys.stderr, flush=True)
-            print(asyncio.run(run_antigravity(args.task, project_dir, gemini_model)))
+            reply = asyncio.run(run_antigravity(contextual_task, project_dir, gemini_model))
+            append_session_turn("antigravity", gemini_model, args.task, reply)
+            print(reply)
             return 0
 
     print(f"[Antigravity model -> {gemini_model}]", file=sys.stderr, flush=True)
-    print(asyncio.run(run_antigravity(args.task, project_dir, gemini_model)))
-    return 0
+    try:
+        reply = asyncio.run(run_antigravity(contextual_task, project_dir, gemini_model))
+        append_session_turn("antigravity", gemini_model, args.task, reply)
+        print(reply)
+        return 0
+    except Exception as exc:
+        if args.force == "antigravity":
+            raise
+        print(f"[Fallback -> claude ({claude_model})] Antigravity failed: {exc}", file=sys.stderr, flush=True)
+        reply = run_claude(contextual_task, project_dir, use_unattended, claude_model)
+        append_session_turn("claude", claude_model, args.task, reply)
+        print(reply)
+        return 0
 
 
 if __name__ == "__main__":
