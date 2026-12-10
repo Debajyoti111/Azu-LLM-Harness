@@ -28,6 +28,10 @@ if ($gwUp) {
 } else {
     Start-Process -FilePath "openclaw" -ArgumentList "gateway", "run" -WindowStyle Hidden
     Start-Sleep -Seconds 3
-    Write-Host "Started OpenClaw Gateway on http://127.0.0.1:18789"
+    $gwReady = Test-NetConnection -ComputerName 127.0.0.1 -Port 18789 -InformationLevel Quiet -WarningAction SilentlyContinue
+    if ($gwReady) {
+        Write-Host "Started OpenClaw Gateway on http://127.0.0.1:18789"
+    } else {
+        Write-Warning "OpenClaw Gateway did not bind to 127.0.0.1:18789 yet. Check ~\.openclaw\tmp\openclaw logs."
+    }
 }
-openclaw gateway status
