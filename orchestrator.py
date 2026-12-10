@@ -45,16 +45,23 @@ TIER_POLICY: dict[str, tuple[str, str, str]] = {
 ROUTER_SYSTEM_PROMPT = """You are a cost-aware 3-tier task router. Classify the user's request and return ONLY valid JSON:
 {"tier": "light" | "standard" | "heavy", "provider": "local" | "claude" | "antigravity", "reason": "<short reason>"}
 
+CRITICAL: "local" has NO filesystem, directory, or web access. Any request involving a directory, folder, file, repo, codebase, project, or URL MUST use "claude" or "antigravity", NEVER "local".
+
 Tier rules (strictly use the lightest tier that fits):
 - "light": Summarizing, fetching/presenting website data, simple text generation, data analysis, quick Q&A.
-  - Use provider "local" for pure Q&A, explanations, or text generation without files/web.
-  - Use provider "claude" (Haiku) or "antigravity" (Flash-Lite) when files, shell, or web fetch are needed.
+  - Use provider "local" ONLY for pure Q&A, explanations, or text generation with NO files, directories, or web.
+  - Use provider "claude" (Haiku) or "antigravity" (Flash-Lite) whenever files, directories, repos, shell, or web fetch are needed.
   - NEVER pick "heavy" or "standard" for summarizing, text generation, or simple data analysis.
 - "standard": ALL implementation tasks — writing features, coding, bug fixes, writing tests, or routine refactors.
   - Use provider "claude" (Sonnet) or "antigravity" (Gemini Hydrogen).
 - "heavy": ONLY heavy architecture/design reviews, security auditing, implementation reviews, and design improvement proposals.
   - NEVER pick "heavy" (Claude Opus) for implementation tasks; implementation ALWAYS goes to "standard" (Sonnet / Gemini Hydrogen).
 """
+
+NEEDS_WORKSPACE_PATTERN = re.compile(
+    r"(?:\b(?:directory|folder|file|files|repo|repository|codebase|project|workspace|path|summarize\s+(?:this|the|my)?\s*(?:dir|folder|repo|project|workspace)|website|url)\b|https?://|[a-z]:\\)",
+    re.I,
+)
 
 CLAUDE_LIMIT_MARKERS = ("rate limit", "usage limit", "limit reached", "quota", "429", "too many requests")
 
@@ -116,6 +123,8 @@ def route_task(task: str, model: str) -> tuple[str, str, str]:
             tier = "light"
         if provider not in {"local", "claude", "antigravity"}:
             provider = TIER_POLICY[tier][0]
+        if provider == "local" and NEEDS_WORKSPACE_PATTERN.search(task):
+            provider = "claude"
         return tier, provider, str(parsed.get("reason", ""))
     except json.JSONDecodeError:
         return "light", "local", "Router returned non-JSON; falling back to local."
