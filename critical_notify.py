@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import re
+import posixpath
 import smtplib
 import sys
 import urllib.error
@@ -12,9 +13,14 @@ from email.message import EmailMessage
 from pathlib import Path
 
 CRITICAL_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\brm\s+-[a-z]*r[a-z]*f\b|\brm\s+-rf\b", re.I), "recursive force delete (rm -rf)"),
-    (re.compile(r"\bremove-item\b.*-recurse|\bdel\s+/[sq]\b", re.I), "recursive Windows delete"),
-    (re.compile(r"\bgit\s+push\b.*--force|\bgit\s+reset\s+--hard\b", re.I), "destructive git operation"),
+    # rm with recursive + force in any order/form: -rf, -fr, -r -f, -Rf, --recursive --force
+    (re.compile(r"\brm\b(?=[^\n;|&]*\s(?:-[a-z]*[rR][a-z]*|--recursive)\b)(?=[^\n;|&]*\s(?:-[a-z]*f[a-z]*|--force)\b)", re.I),
+     "recursive force delete (rm)"),
+    (re.compile(r"\bremove-item\b(?=[^\n;|&]*-recurse)|\bdel\s+(?:[^\n;|&]*\s)?/[sq]\b|\b(?:rd|rmdir)\s+(?:[^\n;|&]*\s)?/s\b", re.I),
+     "recursive Windows delete"),
+    (re.compile(r"\bremove-item\b[^\n;|&]*-force", re.I), "forced Windows delete"),
+    (re.compile(r"\bgit\s+push\b[^\n;|&]*(?:\s-[a-z]*f[a-z]*\b|--force|\s\+\S)", re.I), "force push"),
+    (re.compile(r"\bgit\s+reset\s+--hard\b|\bgit\s+clean\s+(?:[^\n;|&]*\s)?-[a-z]*f", re.I), "destructive git operation"),
     (re.compile(r"\bdrop\s+(?:table|database)\b|\btruncate\s+table\b", re.I), "destructive SQL operation"),
     (re.compile(r"\b(?:shutdown|restart-computer|format\s+[a-z]:)\b", re.I), "system-level destructive command"),
 ]
@@ -24,7 +30,7 @@ SENSITIVE_PATH_PATTERN = re.compile(
     r"(?=$|[\"'\s,}\\/;|&>)])",
     re.I,
 )
-READ_TOOLS = {"read", "read_file", "notebookread"}
+READ_TOOLS = {"read", "read_file", "notebookread", "grep", "glob", "ls", "list_dir", "search_files", "find"}
 WRITE_TOOLS = {"write_file", "edit_file", "write", "edit", "multiedit", "notebookedit"}
 
 
@@ -128,20 +134,75 @@ def handle_claude_permission_hook(raw_stdin: str) -> int:
     return 0
 
 
-def _outside_allowed_root(tool_name: str, tool_input: dict) -> str | None:
-    """Return the offending path when a write targets a folder outside ALLOWED_UNATTENDED_ROOT."""
-    if tool_name.lower() not in WRITE_TOOLS:
-        return None
-    raw = tool_input.get("file_path") or tool_input.get("notebook_path") or tool_input.get("path")
-    if not raw:
-        return None
-    root = Path(os.environ.get("ALLOWED_UNATTENDED_ROOT", r"E:\Personal_Projects")).resolve()
-    target = Path(str(raw)).resolve()
+PATH_KEYS = {"file_path", "path", "notebook_path", "filepath", "file", "directory", "dir", "cwd", "target", "pattern", "glob"}
+BASH_PATH_PATTERN = re.compile(r"(?<![\w.:/])(?:[A-Za-z]:[\\/][^\s\"'<>|;&)]*|~[\\/][^\s\"'<>|;&)]*|/[^\s\"'<>|;&)]*)")
+HARMLESS_ABSOLUTE = ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/stdin", "/")  # "/" alone is a regex/flag artefact
+
+
+def _norm(path: str) -> str:
+    return posixpath.normpath(path.replace("\\", "/")).lower().rstrip("/")
+
+
+def _under_root(path: str, root: str) -> bool:
+    p, r = _norm(path), _norm(root)
+    return p == r or p.startswith(r + "/")
+
+
+def _walk_strings(value: object, key: str = ""):
+    if isinstance(value, dict):
+        for k, v in value.items():
+            yield from _walk_strings(v, str(k).lower())
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            yield from _walk_strings(v, key)
+    elif isinstance(value, str):
+        yield key, value
+
+
+def outside_allowed_root(tool_name: str, tool_input: object, cwd: str = "") -> str | None:
+    """Return the first path a tool call would touch outside ALLOWED_UNATTENDED_ROOT, else None.
+
+    Checks every path-like argument for any tool (reads included) and scans Bash commands for
+    absolute/home paths (best effort: a shell can always build a path at run time).
+    """
+    root = os.environ.get("ALLOWED_UNATTENDED_ROOT", r"E:\Personal_Projects")
     try:
-        target.relative_to(root)
-        return None
-    except ValueError:
-        return str(target)
+        root = str(Path(root).resolve()) if Path(root).is_absolute() and os.name != "nt" else root
+    except OSError:
+        pass
+    base = cwd or root
+    candidates: list[str] = []
+    for key, text in _walk_strings(tool_input):
+        if tool_name.lower() == "bash" and key in {"command", "script", "cmd"}:
+            candidates += [m.group(0).rstrip(".,;:") for m in BASH_PATH_PATTERN.finditer(text)]
+        elif key in PATH_KEYS or re.match(r"^(?:[A-Za-z]:[\\/]|/|~[\\/])", text):
+            candidates.append(text)
+    for raw in candidates:
+        raw = raw.strip()
+        if not raw or raw in HARMLESS_ABSOLUTE or raw.startswith("/dev/"):
+            continue
+        if key_is_glob_only(raw):
+            continue
+        if raw.startswith("~"):
+            return raw
+        absolute = bool(re.match(r"^(?:[A-Za-z]:[\\/]|/|\\\\)", raw))
+        full = raw if absolute else f"{base}/{raw}"
+        if os.path.isabs(full) and Path(full).exists():
+            try:
+                full = str(Path(full).resolve())
+            except OSError:
+                pass
+        if not _under_root(full, root):
+            return raw
+    return None
+
+
+def key_is_glob_only(raw: str) -> bool:
+    """A bare pattern such as '*.py' or 'TODO' carries no location."""
+    return not re.search(r"[\\/]", raw) and not re.match(r"^[A-Za-z]:", raw) and not raw.startswith("~")
+
+
+MAX_REVIEWABLE_CHARS = 1400  # what fits in an approval prompt without hiding part of a command
 
 
 def handle_pretooluse_hook(raw_stdin: str) -> int:
@@ -158,22 +219,59 @@ def handle_pretooluse_hook(raw_stdin: str) -> int:
     tool_name = str(payload.get("tool_name", "unknown"))
     tool_input = payload.get("tool_input") or {}
 
+    cwd = str(payload.get("cwd", ""))
     critical, reason = is_critical_action(tool_name, tool_input)
-    outside = None if critical else _outside_allowed_root(tool_name, tool_input if isinstance(tool_input, dict) else {})
-    if outside:
-        critical, reason = True, f"writes outside the allowed workspace ({outside})"
+    if not critical:
+        outside = outside_allowed_root(tool_name, tool_input, cwd)
+        if outside:
+            critical, reason = True, f"touches a path outside the allowed workspace ({outside})"
     if not critical:
         return 0
 
-    send_alert(
-        f"Blocked {tool_name} in an unattended run",
-        f"Reason: {reason}\nInput: {json.dumps(tool_input)[:400]}",
-    )
+    detail = describe_input(tool_name, tool_input)
+    if len(detail) > MAX_REVIEWABLE_CHARS:
+        print(
+            f"Blocked by harness policy: {reason}. The call is {len(detail)} characters, too long to show you for approval. "
+            "Split it into smaller steps and try again.",
+            file=sys.stderr,
+        )
+        return 2
+    decision = ask_user(f"Claude wants to run {tool_name}", f"{detail}\nWhy flagged: {reason}", cwd)
+    if decision:
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "allow",
+            "permissionDecisionReason": "Approved by the user in Telegram",
+        }}))
+        return 0
+    verdict = "The user denied it" if decision is False else "No approval was given"
     print(
-        f"Blocked by harness policy: {reason}. Do not retry this action; explain what you need to the user instead.",
+        f"Blocked by harness policy: {reason}. {verdict}. Do not retry this action; explain what you need instead.",
         file=sys.stderr,
     )
     return 2
+
+
+def describe_input(tool_name: str, tool_input: object) -> str:
+    """Short human-readable form of a tool call for the approval prompt."""
+    if isinstance(tool_input, dict):
+        for key in ("command", "file_path", "path", "notebook_path", "url"):
+            if tool_input.get(key):
+                return f"{tool_name}: {tool_input[key]}"
+    return f"{tool_name}: {json.dumps(tool_input)}"
+
+
+def ask_user(title: str, detail: str, cwd: str = "") -> bool | None:
+    """Ask for approval through the Telegram bridge. Falls back to an alert plus deny (None)."""
+    from approvals import request_approval
+
+    if len(detail) > MAX_REVIEWABLE_CHARS:  # never show a prompt that hides part of the action
+        send_alert(f"Blocked: {title}", f"{detail[:400]}…\n(Too long to review in Telegram, so it was denied.)")
+        return False
+    decision = request_approval(title, detail, cwd)
+    if decision is None:
+        send_alert(f"Blocked: {title}", f"{detail}\n(No Telegram bridge was running to ask you, so it was denied.)")
+    return decision
 
 
 def main() -> int:
@@ -183,7 +281,11 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.pretooluse:
-        return handle_pretooluse_hook(sys.stdin.read())
+        try:
+            return handle_pretooluse_hook(sys.stdin.read())
+        except BaseException as exc:  # noqa: BLE001 - a crashing guard must block, not let the tool run
+            print(f"Blocked: the harness safety hook failed ({type(exc).__name__}: {exc}).", file=sys.stderr)
+            return 2
 
     if args.claude_hook:
         return handle_claude_permission_hook(sys.stdin.read())

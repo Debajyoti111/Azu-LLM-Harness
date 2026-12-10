@@ -73,3 +73,12 @@ python -m unittest discover -s tests -t .
      - `"Use Antigravity to add unit tests in E:\Personal_Projects\my-app"`
      - `"Use Claude Code to fix the failing build in E:\Personal_Projects\my-app"`
      - `"Refactor this function"` (local router picks the worker)
+
+## Permissions, queueing, models, deleting (Telegram)
+
+- **Approvals.** Destructive commands (any `rm -rf` spelling, `git push -f`/`+branch`, `git clean -f`, `rd /s`), secrets/`.env`, and reading or writing anything outside `ALLOWED_UNATTENDED_ROOT` (Read, Grep, Glob, Bash paths, Gemini tools) pause the agent and sends Allow / Deny buttons. No answer in `APPROVAL_TIMEOUT_S` (default 600) means Deny, as does a command too long to show in full, a crashing hook, or the job ending (cancel/interrupt) while you are being asked. Known limit: a shell command can build a path at run time, so Bash path checks are best effort. This covers Claude Code (PreToolUse hook), Gemini (Antigravity hook) and the local model's tools. Without a running bridge (plain CLI) such actions are denied and you get an alert, as before.
+- **Messages during a job** are queued and you get buttons: *Interrupt & combine* (stops the job, keeps its partial output as context, runs your new message with the earlier request attached), *Keep queued*, or *Drop it*.
+- **Models.** Default is auto routing. `/model <opus|sonnet|haiku|hydrogen|flash-lite|local|claude|antigravity|agent>` pins the active project, `/model auto` unpins. `/setmodel` lists and changes the default model ids used by auto routing. A pinned model is always used; if it hits a usage limit or fails you get a warning and the next safest option runs.
+- **Fallbacks.** A usage limit on Claude skips the other Claude models (same account) and goes to Gemini. Tool-using agents that already edited files are only replaced on a limit, and the next agent is told to check the current state first.
+- **Deleting.** `/delete [name|id]` (refused while the project has running or queued jobs) asks *Delete / Archive / Cancel*; choosing Delete asks again before wiping the project's saved context in SQLite (or archives it instead, keeping context). Files on disk are never touched.
+- **Web.** Claude Code has `WebSearch`/`WebFetch`; the local model has `web_search` and `fetch_url` (public hosts only, redirects re-checked). Gmail, Calendar and Drive are not built yet: see `GOOGLE_SETUP.md`.

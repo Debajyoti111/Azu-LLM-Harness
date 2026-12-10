@@ -100,18 +100,47 @@ def _resolve_scoped(raw_path: str, project_dir: Path, allowed_root: Path) -> Pat
     """Resolve a path relative to project_dir and enforce allowed_root access."""
     candidate = Path(raw_path)
     resolved = (candidate if candidate.is_absolute() else (project_dir / candidate)).resolve()
+    if SENSITIVE_PATH_PATTERN.search(str(resolved)):
+        # Secrets such as the harness's own .env (bot token, API keys) are never exposed.
+        raise PermissionError(f"Access to secret file '{resolved.name}' is blocked.")
     try:
         resolved.relative_to(allowed_root.resolve())
-    except ValueError as exc:
-        send_alert(
-            "Local model requested path outside E:\\Personal_Projects",
-            f"Path: {resolved}",
-        )
-        raise PermissionError(f"Path '{resolved}' is outside {allowed_root}; approval alert sent.") from exc
-    if SENSITIVE_PATH_PATTERN.search(str(resolved)):
-        # Secrets such as the harness's own .env (bot token, API keys) live inside the allowed root.
-        raise PermissionError(f"Access to secret file '{resolved.name}' is blocked.")
+    except ValueError:
+        from critical_notify import ask_user
+
+        if not ask_user(
+            "Local model wants a path outside your workspace",
+            f"Path: {resolved}\nAllowed root: {allowed_root}",
+            str(project_dir),
+        ):
+            raise PermissionError(f"Path '{resolved}' is outside {allowed_root} and was not approved.") from None
     return resolved
+
+
+def _is_public_host(url: str) -> bool:
+    """False for localhost/private addresses, so a model cannot probe your machine or LAN (incl. the approval endpoint)."""
+    import ipaddress
+    import socket
+
+    host = urllib.parse.urlparse(url).hostname or ""
+    if not host:
+        return False
+    try:
+        addresses = {info[4][0] for info in socket.getaddrinfo(host, None)}
+    except OSError:
+        return False  # unresolvable: refuse rather than guess
+    return bool(addresses) and all(ipaddress.ip_address(a.split("%")[0]).is_global for a in addresses)
+
+
+class _PublicOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """Re-check every redirect hop: a public page must not bounce the fetch to localhost or the LAN."""
+
+    max_redirections = 5
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        if not newurl.startswith(("http://", "https://")) or not _is_public_host(newurl):
+            raise urllib.error.URLError(f"redirect to a non-public address was blocked: {newurl[:100]}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _strip_html(raw: str) -> str:
@@ -165,14 +194,17 @@ def execute_local_tool(name: str, args: dict, project_dir: Path, allowed_root: P
             url = str(args.get("url", "")).strip()
             if not url.startswith(("http://", "https://")):
                 return "Error: URL must start with http:// or https://"
+            if not _is_public_host(url):
+                return "Error: fetch_url only reaches public websites, not localhost or private network addresses."
             req = urllib.request.Request(url, headers={"User-Agent": "LLM-Orchestrator/1.0"})
             try:
                 import certifi
                 ssl_ctx = ssl.create_default_context(cafile=certifi.where())
             except ImportError:
                 ssl_ctx = ssl.create_default_context()
-            with urllib.request.urlopen(req, timeout=15, context=ssl_ctx) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
+            opener = urllib.request.build_opener(_PublicOnlyRedirects, urllib.request.HTTPSHandler(context=ssl_ctx))
+            with opener.open(req, timeout=15) as resp:
+                raw = resp.read(MAX_TEXT_CHARS * 20).decode("utf-8", errors="replace")
                 ctype = resp.headers.get("Content-Type", "")
                 cleaned = raw if "json" in ctype.lower() else _strip_html(raw)
                 return cleaned[:MAX_TEXT_CHARS]
@@ -277,7 +309,7 @@ def _ollama_chat(messages: list[dict], tools: list[dict] | None = None, timeout:
         return json.loads(resp.read().decode("utf-8"))["message"]
 
 
-def run_local_tool_loop(task: str, project_dir: Path, tools: list[dict], on_tool, max_steps: int = 4) -> str:
+def run_local_tool_loop(task: str, project_dir: Path, tools: list[dict], on_tool, max_steps: int = 4, stop=None) -> str:
     """Let the local model call scoped file/URL tools, then return its final answer text."""
     import config
 
@@ -292,13 +324,19 @@ def run_local_tool_loop(task: str, project_dir: Path, tools: list[dict], on_tool
         },
         {"role": "user", "content": task},
     ]
+    def check_stop() -> None:
+        if stop is not None and stop.is_set():
+            raise RuntimeError("job was cancelled")
+
     for _ in range(max_steps):
+        check_stop()
         msg = _ollama_chat(messages, tools=tools)
         messages.append(msg)
         calls = extract_tool_calls(msg)
         if not calls:
             return str(msg.get("content", ""))
         for name, args in calls:
+            check_stop()
             on_tool(name)
             messages.append({"role": "tool", "content": execute_local_tool(name, args, project_dir, config.ALLOWED_ROOT)})
     return str(_ollama_chat(messages).get("content", ""))

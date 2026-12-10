@@ -11,13 +11,53 @@ import urllib.request
 from dataclasses import dataclass, field
 
 import config
+import db
 
-TIER_POLICY: dict[str, tuple[str, str, str]] = {
-    # tier -> (default_provider, claude_model_alias, gemini_fallback_model)
-    "light": ("claude", "haiku", config.GEMINI_LIGHT_MODEL),
-    "standard": ("claude", "sonnet", config.GEMINI_HYDROGEN_MODEL),
-    "heavy": ("claude", "opus", config.GEMINI_HYDROGEN_MODEL),
+# Defaults; each can be changed from Telegram with /setmodel and is stored in SQLite.
+MODEL_SETTING_DEFAULTS: dict[str, str] = {
+    "light": "haiku",
+    "standard": "sonnet",
+    "heavy": "opus",
+    "gemini-light": config.GEMINI_LIGHT_MODEL,
+    "gemini": config.GEMINI_HYDROGEN_MODEL,
+    "local": config.LOCAL_MODEL,
 }
+
+
+_SAFE_MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\-\[\]]{0,63}$")
+
+
+def validate_model_setting(key: str, value: str) -> str | None:
+    """Return an error message when value cannot be a model for this slot, else None."""
+    if not _SAFE_MODEL_ID.match(value):
+        return "Model ids may only contain letters, digits and . _ : - [ ]."
+    if key in ("light", "standard", "heavy") and not (value in ("haiku", "sonnet", "opus") or value.startswith("claude-")):
+        return "Claude slots take `haiku`, `sonnet`, `opus` or a full id starting with `claude-`."
+    if key.startswith("gemini") and not value.startswith("gemini"):
+        return "Gemini slots take an id starting with `gemini`."
+    return None
+
+
+def model_settings() -> dict[str, str]:
+    """Current default models, with user overrides from /setmodel applied."""
+    return {key: db.get_setting(f"model.{key}", default) or default for key, default in MODEL_SETTING_DEFAULTS.items()}
+
+
+def apply_local_model_setting() -> None:
+    config.LOCAL_MODEL = model_settings()["local"]
+
+
+def tier_policy() -> dict[str, tuple[str, str, str]]:
+    """tier -> (default_provider, claude_model, gemini_model)."""
+    m = model_settings()
+    return {
+        "light": ("claude", m["light"], m["gemini-light"]),
+        "standard": ("claude", m["standard"], m["gemini"]),
+        "heavy": ("claude", m["heavy"], m["gemini"]),
+    }
+
+
+TIER_POLICY = tier_policy  # backwards-compatible name
 
 BUILTIN_PROVIDERS = ("local", "claude", "antigravity")
 
@@ -49,10 +89,9 @@ PROMPT_MODEL_PATTERNS: list[tuple[re.Pattern[str], dict[str, str]]] = [
     (re.compile(_VERB + r"(?:claude\s+)?opus\b", re.I), {"provider": "claude", "claude_model": "opus", "tier": "heavy"}),
     (re.compile(_VERB + r"(?:claude\s+)?sonnet\b", re.I), {"provider": "claude", "claude_model": "sonnet", "tier": "standard"}),
     (re.compile(_VERB + r"(?:claude\s+)?haiku\b", re.I), {"provider": "claude", "claude_model": "haiku", "tier": "light"}),
-    (re.compile(_VERB + r"(?:gemini\s+)?hydrogen\b", re.I),
-     {"provider": "antigravity", "gemini_model": config.GEMINI_HYDROGEN_MODEL, "tier": "standard"}),
+    (re.compile(_VERB + r"(?:gemini\s+)?hydrogen\b", re.I), {"provider": "antigravity", "gemini_slot": "gemini", "tier": "standard"}),
     (re.compile(_VERB + r"(?:gemini\s+)?flash[- ]?lite\b", re.I),
-     {"provider": "antigravity", "gemini_model": config.GEMINI_LIGHT_MODEL, "tier": "light"}),
+     {"provider": "antigravity", "gemini_slot": "gemini-light", "tier": "light"}),
     (re.compile(_VERB + r"(?:local|ollama)\b", re.I), {"provider": "local", "tier": "light"}),
     (re.compile(_VERB + r"claude(?:\s+code)?\b", re.I), {"provider": "claude"}),
     (re.compile(_VERB + r"(?:antigravity|gemini)\b", re.I), {"provider": "antigravity"}),
@@ -61,20 +100,24 @@ PROMPT_MODEL_PATTERNS: list[tuple[re.Pattern[str], dict[str, str]]] = [
 
 @dataclass
 class Route:
-    """Where a task goes and why."""
+    """Where a task goes and why. fallbacks are (provider, model) pairs, safest first."""
 
     tier: str
     provider: str
     claude_model: str
     gemini_model: str
     reason: str
-    fallbacks: list[str] = field(default_factory=list)
+    fallbacks: list[tuple[str, str]] = field(default_factory=list)
+    explicit: bool = False  # the user chose the model (pin or "use X")
 
-    def label(self) -> str:
-        model = {"claude": self.claude_model, "antigravity": self.gemini_model, "local": config.LOCAL_MODEL}.get(
+    @property
+    def model(self) -> str:
+        return {"claude": self.claude_model, "antigravity": self.gemini_model, "local": config.LOCAL_MODEL}.get(
             self.provider, self.provider
         )
-        return f"{self.provider}/{model} ({self.tier})"
+
+    def label(self) -> str:
+        return f"{self.provider}/{self.model} ({self.tier})"
 
 
 def extract_prompt_override(task: str, extra_agents: list[str] | None = None) -> dict[str, str]:
@@ -126,10 +169,10 @@ def llm_route(task: str) -> tuple[str, str, str]:
     parsed = _ollama_json(ROUTER_SYSTEM_PROMPT, task[:4000], config.ROUTER_TIMEOUT_S)
     tier = str(parsed.get("tier", "light")).lower()
     provider = str(parsed.get("provider", "claude")).lower()
-    if tier not in TIER_POLICY:
+    if tier not in ("light", "standard", "heavy"):
         tier = "light"
     if provider not in BUILTIN_PROVIDERS:
-        provider = TIER_POLICY[tier][0]
+        provider = "claude"
     if provider == "local" and NEEDS_ACTION_PATTERN.search(task):
         provider = "claude"
     return tier, provider, str(parsed.get("reason", ""))[:160]
@@ -143,16 +186,27 @@ def decide(
     gemini_model: str | None = None,
     use_llm: bool = True,
     extra_agents: list[str] | None = None,
+    pinned: str | None = None,
 ) -> Route:
-    """Pick a route. Order: --force, prompt override, heuristic (if confident), local LLM, heuristic."""
+    """Pick a route. Order: --force, "use X" in the prompt, project pin, heuristics, local LLM."""
     override = extract_prompt_override(task, extra_agents)
+    pin_note = ""
+    if not override and pinned:
+        override = extract_prompt_override(f"use {pinned}", extra_agents)
+        if override:
+            override["_pinned"] = pinned
+        else:
+            pin_note = f" (pinned model '{pinned}' is no longer available; using auto)"
+    policy = tier_policy()
+    settings = model_settings()
 
     if force:
         chosen_tier = tier or override.get("tier") or "standard"
         provider, reason = force, "forced"
     elif "provider" in override:
         chosen_tier = tier or override.get("tier") or heuristic_route(task)[0]
-        provider, reason = override["provider"], "requested in prompt"
+        provider = override["provider"]
+        reason = f"pinned to {override['_pinned']} for this project" if "_pinned" in override else "requested in prompt"
     else:
         h_tier, h_provider, h_reason = heuristic_route(task)
         confident = h_reason.startswith("heuristic: review") or h_reason.startswith("heuristic: implementation")
@@ -167,24 +221,56 @@ def decide(
         if tier:
             chosen_tier = tier
 
-    _, default_claude, default_gemini = TIER_POLICY.get(chosen_tier, TIER_POLICY["standard"])
+    _, default_claude, default_gemini = policy.get(chosen_tier, policy["standard"])
+    claude_choice = override.get("claude_model")
+    if claude_choice in ("haiku", "sonnet", "opus"):
+        claude_choice = settings[{"haiku": "light", "sonnet": "standard", "opus": "heavy"}[claude_choice]]
+    gemini_choice = settings[override["gemini_slot"]] if "gemini_slot" in override else None
+    reason += pin_note
     route = Route(
         tier=chosen_tier,
         provider=provider,
-        claude_model=claude_model or override.get("claude_model") or default_claude,
-        gemini_model=gemini_model or override.get("gemini_model") or default_gemini,
+        claude_model=claude_model or claude_choice or default_claude,
+        gemini_model=gemini_model or gemini_choice or default_gemini,
         reason=reason,
+        explicit=bool(force or "provider" in override),
     )
-    route.fallbacks = fallback_chain(route.provider, forced=bool(force))
+    route.fallbacks = [] if force else fallback_chain(route, needs_tools=bool(NEEDS_ACTION_PATTERN.search(task)))
     return route
 
 
-def fallback_chain(provider: str, forced: bool = False) -> list[str]:
-    """Providers to try, in order, after the first one fails."""
-    if forced:
-        return []
-    return {
-        "local": ["claude", "antigravity"],
-        "claude": ["antigravity"],
-        "antigravity": ["claude"],
-    }.get(provider, ["claude"])
+def fallback_chain(route: Route, needs_tools: bool = True) -> list[tuple[str, str]]:
+    """Next-safest (provider, model) options after the chosen one fails or hits a usage limit.
+
+    Stronger models fall back to the next strongest; the local model is only offered for
+    plain questions, because it cannot edit files or run commands.
+    """
+    m = model_settings()
+    claude_rank = [m["heavy"], m["standard"], m["light"]]
+    chain: list[tuple[str, str]] = []
+    if route.provider == "claude":
+        model = route.claude_model
+        if model == m["heavy"]:
+            chain = [("claude", m["standard"]), ("antigravity", m["gemini"]), ("claude", m["light"])]
+        elif model == m["light"]:
+            chain = [("antigravity", m["gemini-light"]), ("antigravity", m["gemini"])]
+        else:
+            chain = [("antigravity", m["gemini"]), ("claude", m["light"]), ("antigravity", m["gemini-light"])]
+    elif route.provider == "antigravity":
+        if route.gemini_model == m["gemini-light"]:
+            chain = [("claude", m["light"]), ("antigravity", m["gemini"])]
+        else:
+            chain = [("claude", m["standard"]), ("claude", m["light"])]
+    elif route.provider == "local":
+        chain = [("claude", m["light"]), ("antigravity", m["gemini-light"])]
+    else:  # custom agent
+        chain = [("claude", claude_rank[1]), ("antigravity", m["gemini"])]
+    if not needs_tools and route.provider != "local":
+        chain.append(("local", m["local"]))
+    seen = {(route.provider, route.model)}
+    out = []
+    for item in chain:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out

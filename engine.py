@@ -222,27 +222,43 @@ async def _emit(emit: EmitFn | None, event: Event) -> None:
         await result
 
 
-def _model_for(provider: str, route: router.Route) -> str:
-    return {"claude": route.claude_model, "antigravity": route.gemini_model, "local": config.LOCAL_MODEL}.get(provider, provider)
-
-
 def _stream_for(
-    provider: str, project: dict, task: str, route: router.Route, unattended: bool, registry: dict, db_path: Path
+    provider: str, model: str, project: dict, task: str, unattended: bool, registry: dict, db_path: Path | None
 ) -> tuple[AsyncIterator[Event], bool]:
     """Return (event stream, used_resume)."""
     cwd = Path(project["project_dir"])
     if provider == "claude":
         resume_id = project.get("claude_session_id")
         prompt = db.format_prompt_with_context(project["id"], task, db_path, since_provider="claude" if resume_id else None)
-        return workers.stream_claude(prompt, cwd, route.claude_model, resume_id=resume_id, unattended=unattended), bool(resume_id)
+        return workers.stream_claude(prompt, cwd, model, resume_id=resume_id, unattended=unattended), bool(resume_id)
     prompt = db.format_prompt_with_context(project["id"], task, db_path)
     if provider == "antigravity":
-        return workers.stream_antigravity(prompt, cwd, route.gemini_model), False
+        return workers.stream_antigravity(prompt, cwd, model), False
     if provider == "local":
         return workers.stream_local(prompt, cwd), False
     if provider in registry:
         return workers.stream_cli_agent(provider, registry[provider], prompt, cwd), False
     raise WorkerError(f"Unknown agent '{provider}'")
+
+
+HANDOFF_NOTE = (
+    "\n\n[Note: {who} already started this task and stopped early ({why}); it may have changed files. "
+    "Check the current state of the project first and do not redo work that is already done.]"
+)
+
+
+def _can_fall_back(provider: str, error: Exception, touched: bool = False) -> bool:
+    """Falling back after a half-done edit could apply changes twice. Tool-using agents are only
+    abandoned for usage limits, a missing CLI, or when they had not touched anything yet."""
+    limit = bool(getattr(error, "limit", False))
+    if provider == "claude":
+        return limit or "not found on PATH" in str(error)
+    return limit or not touched or "not installed" in str(error) or "not found on PATH" in str(error)
+
+
+def _warning_text(provider: str, model: str, error: Exception, nxt: tuple[str, str]) -> str:
+    what = "hit a usage/rate limit" if getattr(error, "limit", False) else f"failed ({str(error)[:200]})"
+    return f"⚠️ {provider}/{model} {what}. Falling back to {nxt[0]}/{nxt[1]}."
 
 
 async def run_turn(
@@ -261,9 +277,9 @@ async def run_turn(
     project = db.get_session(project["id"], db_path) or project  # pick up a fresh Claude session id
     registry = workers.load_agent_registry()
     route = await asyncio.to_thread(
-        router.decide, task, force, tier, claude_model, gemini_model, True, list(registry)
+        router.decide, task, force, tier, claude_model, gemini_model, True, list(registry), project.get("pinned_model")
     )
-    await _emit(emit, Event("status", f"Route: {route.label()} · {route.reason}", {"route": route.label()}))
+    await _emit(emit, Event("status", f"Route: {route.label()} · {route.reason}", {"route": route.label(), "provider": route.provider}))
 
     project_dir = Path(project["project_dir"])
     if not project_dir.is_dir():
@@ -275,27 +291,30 @@ async def run_turn(
         )
         await _emit(emit, Event("status", f"{project_dir} is outside {config.ALLOWED_ROOT}: tools that need approval are denied."))
 
-    providers = [route.provider, *route.fallbacks]
+    candidates = [(route.provider, route.model), *route.fallbacks]
     used: list[str] = []
     last_error: Exception | None = None
-    for index, provider in enumerate(providers):
-        if index > 0:
-            await _emit(emit, Event("status", f"Falling back to {provider}: {last_error}"))
-        used.append(provider)
+    run_task = task  # what the agent is told; gains a hand-over note after a half-done attempt
+    index = 0
+    while index < len(candidates):
+        provider, model = candidates[index]
+        used.append(f"{provider}/{model}")
         retried_fresh = False
+        touched = False
         while True:
             used_resume = False
             try:
-                stream, used_resume = _stream_for(provider, project, task, route, unattended, registry, db_path)
+                stream, used_resume = _stream_for(provider, model, project, run_task, unattended, registry, db_path)
                 final: Event | None = None
                 async for event in stream:
                     if event.kind == "final":
                         final = event
                     else:
+                        if event.kind == "tool":
+                            touched = True
                         await _emit(emit, event)
                 if final is None:
                     raise WorkerError(f"{provider} returned no result")
-                model = _model_for(provider, route)
                 db.append_message(project["id"], provider, model, task, final.text, db_path)
                 if provider == "claude" and final.data.get("session_id"):
                     db.set_claude_session_id(project["id"], final.data["session_id"], db_path)
@@ -306,7 +325,7 @@ async def run_turn(
                     route=route,
                     elapsed_s=time.monotonic() - started,
                     cost_usd=final.data.get("cost_usd"),
-                    fallbacks_used=used[1:],
+                    fallbacks_used=used[:-1],
                 )
             except WorkerError as exc:
                 last_error = exc
@@ -318,7 +337,16 @@ async def run_turn(
                     await _emit(emit, Event("status", "Claude could not resume its session; retrying with harness context."))
                     continue
                 break
-        can_fall_back = provider != "claude" or getattr(last_error, "limit", False) or "not found on PATH" in str(last_error)
-        if not can_fall_back:
+        nxt_index = index + 1
+        if getattr(last_error, "limit", False) and provider == "claude":
+            # Claude limits are account-wide: other Claude models would hit the same wall, so skip them.
+            while nxt_index < len(candidates) and candidates[nxt_index][0] == "claude":
+                nxt_index += 1
+        if nxt_index >= len(candidates) or not _can_fall_back(provider, last_error, touched):
             break
+        nxt = candidates[nxt_index]
+        if touched:
+            run_task = task + HANDOFF_NOTE.format(who=f"{provider}/{model}", why=str(last_error)[:120])
+        index = nxt_index
+        await _emit(emit, Event("warning", _warning_text(provider, model, last_error, nxt), {"provider": nxt[0], "model": nxt[1]}))
     raise last_error or WorkerError("No provider could run the request")

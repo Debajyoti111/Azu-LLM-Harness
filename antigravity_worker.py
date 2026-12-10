@@ -11,7 +11,9 @@ import asyncio
 import json
 import sys
 
-from critical_notify import is_critical_action, send_alert
+import os
+
+from critical_notify import MAX_REVIEWABLE_CHARS, ask_user, is_critical_action, outside_allowed_root
 
 
 def emit(kind: str, text: str) -> None:
@@ -29,13 +31,19 @@ async def run(prompt: str, model_name: str) -> int:
 
     @pre_tool_call_decide
     def critical_guard_hook(call: "types.ToolCall") -> "types.HookResult":
-        """Allow safe tools; alert and block critical/destructive calls."""
+        """Allow safe tools; ask you in Telegram before critical/destructive calls."""
         emit("tool", f"{call.name}: {json.dumps(call.args)[:120]}")
         critical, reason = is_critical_action(call.name, call.args)
         if not critical:
+            outside = outside_allowed_root(call.name, call.args, os.getcwd())
+            if outside:
+                critical, reason = True, f"touches a path outside the allowed workspace ({outside})"
+        if not critical:
             return types.HookResult(allow=True)
-        send_alert(f"Antigravity blocked critical tool ({call.name})", f"Reason: {reason}\nArgs: {json.dumps(call.args)[:400]}")
-        return types.HookResult(allow=False, message=f"Blocked critical action ({reason}); alert sent.")
+        detail = f"{call.name}: {json.dumps(call.args)}\nWhy flagged: {reason}"
+        if len(detail) <= MAX_REVIEWABLE_CHARS and ask_user(f"Gemini wants to run {call.name}", detail):
+            return types.HookResult(allow=True)
+        return types.HookResult(allow=False, message=f"Blocked critical action ({reason}); the user did not approve it.")
 
     config = LocalAgentConfig(model=model_name, capabilities=CapabilitiesConfig(), hooks=[critical_guard_hook])
     try:

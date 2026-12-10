@@ -40,6 +40,11 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 # Columns added after the first release. Each is applied with ALTER TABLE if missing.
@@ -47,9 +52,13 @@ _MIGRATIONS: list[tuple[str, str]] = [
     ("is_temp", "INTEGER NOT NULL DEFAULT 0"),
     ("claude_session_id", "TEXT"),
     ("auto_named", "INTEGER NOT NULL DEFAULT 0"),
+    ("pinned_model", "TEXT"),  # e.g. "opus", "local", "hydrogen", or a custom agent; NULL = auto
+    ("archived", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
-_SESSION_COLS = "id, name, project_dir, is_active, created_at, updated_at, is_temp, claude_session_id, auto_named"
+_SESSION_COLS = (
+    "id, name, project_dir, is_active, created_at, updated_at, is_temp, claude_session_id, auto_named, pinned_model, archived"
+)
 
 _initialized: set[str] = set()
 _init_lock = threading.Lock()
@@ -132,11 +141,12 @@ def get_session(session_id: str, db_path: Path | None = None) -> dict | None:
     return dict(row) if row else None
 
 
-def list_sessions(db_path: Path | None = None) -> list[dict]:
-    """Return all sessions ordered by most recently updated."""
+def list_sessions(db_path: Path | None = None, include_archived: bool = False) -> list[dict]:
+    """Return sessions ordered by most recently updated (archived ones only on request)."""
     init_db(db_path)
+    where = "" if include_archived else "WHERE archived = 0 "
     with get_connection(db_path) as conn:
-        rows = conn.execute(f"SELECT {_SESSION_COLS} FROM sessions ORDER BY updated_at DESC;").fetchall()
+        rows = conn.execute(f"SELECT {_SESSION_COLS} FROM sessions {where}ORDER BY updated_at DESC;").fetchall()
     return [dict(r) for r in rows]
 
 
@@ -183,8 +193,11 @@ def select_session(identifier: str, db_path: Path | None = None) -> dict | None:
         return None
     with get_connection(db_path) as conn:
         conn.execute("UPDATE sessions SET is_active = 0;")
-        conn.execute("UPDATE sessions SET is_active = 1, updated_at = ? WHERE id = ?;", (_now_iso(), target["id"]))
+        conn.execute(
+            "UPDATE sessions SET is_active = 1, archived = 0, updated_at = ? WHERE id = ?;", (_now_iso(), target["id"])
+        )
     target["is_active"] = 1
+    target["archived"] = 0
     return target
 
 
@@ -220,6 +233,45 @@ def rename_session(session_id: str, new_name: str, auto: bool = False, db_path: 
             (clean, 1 if auto else 0, _now_iso(), session_id),
         )
     return get_session(session_id, db_path)
+
+
+def archive_session(session_id: str, db_path: Path | None = None) -> dict | None:
+    """Hide a project from /projects but keep its context. /use brings it back."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        conn.execute("UPDATE sessions SET archived = 1, is_active = 0 WHERE id = ?;", (session_id,))
+    return get_session(session_id, db_path)
+
+
+def set_pinned_model(session_id: str, choice: str | None, db_path: Path | None = None) -> dict | None:
+    """Pin an agent/model for every message in a project (None = automatic routing)."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        conn.execute("UPDATE sessions SET pinned_model = ? WHERE id = ?;", (choice, session_id))
+    return get_session(session_id, db_path)
+
+
+def count_messages(session_id: str, db_path: Path | None = None) -> int:
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM messages WHERE session_id = ?;", (session_id,)).fetchone()[0])
+
+
+def get_setting(key: str, default: str | None = None, db_path: Path | None = None) -> str | None:
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?;", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_setting(key: str, value: str | None, db_path: Path | None = None) -> None:
+    """Store a global setting; None removes it (back to the default)."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        if value is None:
+            conn.execute("DELETE FROM settings WHERE key = ?;", (key,))
+        else:
+            conn.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value;", (key, value))
 
 
 def promote_session(session_id: str, db_path: Path | None = None) -> dict | None:

@@ -7,16 +7,20 @@
 """
 
 import asyncio
+import json
 import os
 import re
+import secrets
 import sys
 import time
+import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import config
 import db
+import approvals
 import engine
 import router
 import workers
@@ -32,17 +36,25 @@ HELP_TEXT = """**One chat for all your agents.** Just type a request.
 - `#name your request` sends one message to another project.
 - Mention a path under your workspace and I switch to that folder's project.
 - `/projects` list · `/use <name|id>` switch · `/create <name> [folder]` new
-- `/rename <name>` · `/keep` make a temp project permanent · `/end` deselect · `/delete <name|id>`
+- `/rename <name>` · `/keep` make a temp project permanent · `/end` deselect
+- `/delete [name|id]` asks whether to delete or archive, then asks separately before wiping its saved context
 
 **Jobs**
 - `/status` running and queued jobs · `/cancel` stop the current job · `/cancel all` also clear the queue
+- Message sent while a job runs? It is queued, and buttons let you interrupt the job and fold the new message into its context, keep it queued, or drop it.
+
+**Safety**
+- Risky actions (deleting files, secrets, paths outside your workspace) pause and ask you with Allow / Deny buttons. No answer in 10 minutes counts as Deny.
 
 **Context**
 - `/history` · `/forget <n>` · `/clear` (alias `/new`) wipes this project's context
 
 **Agents**
-- Say `use opus`, `use sonnet`, `use haiku`, `use local`, `use hydrogen`, `use flash-lite`, `use claude`, `use antigravity`, or the name of any agent from `/agents`.
-- `/models` · `/agents` · `/help`"""
+- Default is **auto**: the router picks the cheapest model that fits each request.
+- `/model` show this project's choice · `/model <opus|sonnet|haiku|hydrogen|flash-lite|local|claude|antigravity|agent>` pin it · `/model auto` back to automatic
+- `/setmodel` list defaults · `/setmodel <light|standard|heavy|gemini-light|gemini|local> <model id>` change one (`reset` restores it)
+- A pinned model is always used. If it hits a usage limit or fails, I warn you and fall back to the next safest option.
+- One-off: say `use opus` etc. in a message. `/models` · `/agents` · `/help`"""
 
 
 @dataclass
@@ -52,6 +64,14 @@ class Job:
     reply_to: int | None
     created: float = field(default_factory=time.monotonic)
     runner: asyncio.Task | None = None
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
+    partial: list[str] = field(default_factory=list)  # streamed text so far, kept if the job is interrupted
+    provider: str = "?"
+    interrupted: bool = False
+    finishing: bool = False  # run_turn returned; the answer is being sent, too late to cancel
+
+
+APPROVAL_FOOTER = "Allow this?"
 
 
 class Harness:
@@ -65,6 +85,10 @@ class Harness:
         self.slots = asyncio.Semaphore(max(1, config.MAX_PARALLEL_JOBS))
         self.awaiting_name = False
         self.background: set[asyncio.Task] = set()
+        self.approvals: dict[str, asyncio.Future] = {}
+        self.approval_meta: dict[str, tuple[str, int | None, str]] = {}  # id -> (cwd, message id, title)
+        self.approval_server: asyncio.AbstractServer | None = None
+        self.approval_token = secrets.token_hex(16)
 
     # ------------------------------------------------------------------ utils
 
@@ -146,11 +170,11 @@ class Harness:
                 db.promote_session(active["id"])
                 await self.say(f"**{active['name']}** is now a permanent project. Its folder stays at {active['project_dir']}.")
         elif cmd == "/delete":
-            if self.is_busy_name(arg):
-                await self.say("That project has a running job. `/cancel` it first.")
-            else:
-                removed = db.delete_session(arg) if arg else None
-                await self.say(f"Deleted **{removed['name']}** and its history (files on disk were not touched)." if removed else f"Project `{arg}` not found.")
+            await self.cmd_delete(arg, active)
+        elif cmd == "/model":
+            await self.cmd_model(arg, active)
+        elif cmd == "/setmodel":
+            await self.cmd_setmodel(arg)
         elif cmd in {"/history", "/forget", "/clear", "/new"}:
             await self.cmd_context(cmd, arg, active)
         elif cmd == "/status":
@@ -164,6 +188,81 @@ class Harness:
         else:
             return False
         return True
+
+    async def cmd_delete(self, arg: str, active: dict | None) -> None:
+        target = db.find_session(arg) if arg else active
+        if not target:
+            await self.say(f"Project `{arg}` not found." if arg else "No active project. Use `/delete <name|id>`.")
+            return
+        if self.project_busy(target["id"]):
+            await self.say("That project has a running or queued job. `/cancel all` it first, then `/delete` again.")
+            return
+        count = db.count_messages(target["id"])
+        pid = target["id"]
+        await self.ask(
+            f"🗑 Delete project **{target['name']}** (`{pid}`)?\n"
+            f"It has {count} saved context turn(s). Files in {target['project_dir']} are never touched.",
+            [[("🗑 Delete…", f"del:{pid}:d"), ("📦 Archive (keep context)", f"del:{pid}:a")], [("Cancel", f"del:{pid}:c")]],
+        )
+
+    async def cmd_model(self, arg: str, active: dict | None) -> None:
+        if not active:
+            await self.say("No active project. `/use` one first, or say `use opus` etc. inside a message for a one-off choice.")
+            return
+        choice = arg.strip().lower()
+        if not choice:
+            pin = active.get("pinned_model")
+            state = f"pinned to `{pin}`" if pin else "**auto** (the router picks per request)"
+            await self.say(f"**{active['name']}** is {state}.\n\n{describe_models()}")
+            return
+        if choice in {"auto", "default", "off"}:
+            db.set_pinned_model(active["id"], None)
+            await self.say(f"**{active['name']}** is back on **auto** routing.")
+            return
+        if not router.extract_prompt_override(f"use {choice}", list(workers.load_agent_registry())):
+            await self.say(f"Unknown model `{choice}`.\n\n{describe_models()}")
+            return
+        db.set_pinned_model(active["id"], choice)
+        await self.say(
+            f"**{active['name']}** now always uses `{choice}`. If it hits a usage limit or fails, I'll warn you and fall back "
+            "to the next safest option. `/model auto` undoes this."
+        )
+
+    async def cmd_setmodel(self, arg: str) -> None:
+        parts = arg.split()
+        keys = router.MODEL_SETTING_DEFAULTS
+        if len(parts) != 2:
+            current = router.model_settings()
+            lines = ["**Default models** (used by auto routing)"]
+            lines += [f"- `{k}`: `{current[k]}`" + ("" if current[k] == keys[k] else f" (default `{keys[k]}`)") for k in keys]
+            lines.append("\nChange: `/setmodel <key> <model id>` · restore: `/setmodel <key> reset`")
+            await self.say("\n".join(lines))
+            return
+        key, value = parts[0].lower(), parts[1]
+        if key not in keys:
+            await self.say(f"Unknown key `{key}`. Keys: {', '.join(f'`{k}`' for k in keys)}.")
+            return
+        problem = None if value.lower() == "reset" else router.validate_model_setting(key, value)
+        if problem:
+            await self.say(f"Not changed: {problem}")
+            return
+        if value.lower() == "reset":
+            db.set_setting(f"model.{key}", None)
+            value = keys[key]
+        else:
+            db.set_setting(f"model.{key}", value)
+        router.apply_local_model_setting()
+        await self.say(f"`{key}` is now `{value}`.")
+
+    async def ask(self, text: str, buttons: list[list[tuple[str, str]]]) -> int | None:
+        try:
+            return await self.client.send_buttons(self.chat_id, text, buttons)
+        except Exception as exc:  # noqa: BLE001
+            log(f"[send failed] {exc}")
+            return None
+
+    def project_busy(self, pid: str) -> bool:
+        return pid in self.current or bool(self.queues.get(pid))
 
     def is_busy_name(self, ident: str) -> bool:
         s = db.find_session(ident) if ident else None
@@ -224,7 +323,7 @@ class Harness:
         if clear_queue:
             self.queues.get(target["id"], deque()).clear()
         job = self.current[target["id"]]
-        if job.runner:
+        if job.runner and not job.finishing:
             job.runner.cancel()
 
     # ------------------------------------------------------------------ jobs
@@ -266,10 +365,17 @@ class Harness:
         queue = self.queues.setdefault(pid, deque())
         queue.append(job)
         if pid in self.current:
-            await self.say(
-                f"Queued in **{job.project['name']}** (position {len(queue)}). `/cancel` stops the current job.",
-                reply_to=job.reply_to,
-            )
+            running = self.current[pid]
+            try:
+                await self.client.send_buttons(
+                    self.chat_id,
+                    f"Queued in **{job.project['name']}** (position {len(queue)}) behind: {running.task[:80]}\n"
+                    "Stop the current job and add your new message to its context, or let it finish first?",
+                    [[("⏹ Interrupt & combine", f"q:{job.id}:i")], [("Keep queued", f"q:{job.id}:k"), ("Drop it", f"q:{job.id}:d")]],
+                    reply_to=job.reply_to,
+                )
+            except Exception as exc:  # noqa: BLE001
+                log(f"[send failed] {exc}")
         drainer = self.drainers.get(pid)
         if drainer is None or drainer.done():
             self.drainers[pid] = asyncio.create_task(self.drain(pid))
@@ -285,6 +391,7 @@ class Harness:
                     await asyncio.wait([job.runner])
             finally:
                 self.current.pop(pid, None)
+                self.deny_approvals_for(job.project["project_dir"])
 
     async def run_job(self, job: Job) -> None:
         name = job.project["name"]
@@ -296,18 +403,34 @@ class Harness:
 
         def on_event(event: workers.Event) -> None:
             if event.kind == "text":
+                job.partial.append(event.text)
                 live.add_text(event.text)
+            elif event.kind == "warning":
+                live.add_activity(event.text)
+                self.spawn(self.say(event.text, reply_to=job.reply_to))
             elif event.kind == "tool":
                 live.add_activity(f"🔧 {event.text}")
             elif event.kind == "status":
                 live.add_activity(event.text)
+                job.provider = event.data.get("provider", job.provider)
                 if event.data.get("route"):
                     live.set_header(f"⏳ **{job.project['name']}** · {event.data['route']}")
             log(f"[{name}] {event.kind}: {event.text[:160]}")
 
         try:
             result = await engine.run_turn(job.project, job.task, emit=on_event)
+            job.finishing = True
         except asyncio.CancelledError:
+            if job.interrupted:
+                await live.finish(f"⏹ **{job.project['name']}** · interrupted")
+                partial = "".join(job.partial).strip()
+                if partial:
+                    # Keep what the agent had produced so the combined request sees it as context.
+                    db.append_message(
+                        job.project["id"], job.provider, "interrupted", job.task, f"{partial}\n\n[interrupted by the user before finishing]"
+                    )
+                await self.say("Interrupted. Running your new message with the earlier request as context.")
+                return
             await live.finish(f"🛑 **{job.project['name']}** · cancelled")
             await self.say("Stopped.", reply_to=job.reply_to)
             return
@@ -322,14 +445,192 @@ class Harness:
         await live.finish(f"✅ **{job.project['name']}** · {meta}")
         await self.say(f"**{job.project['name']}** · {meta}\n\n{result.text}", reply_to=job.reply_to)
 
+    # ------------------------------------------------------------ approvals
+
+    async def start_approval_server(self) -> None:
+        """Local HTTP endpoint that agent hooks call to ask you for permission."""
+        self.approval_server = await asyncio.start_server(self._serve_approval, "127.0.0.1", 0)
+        port = self.approval_server.sockets[0].getsockname()[1]
+        os.environ["HARNESS_APPROVAL_URL"] = f"http://127.0.0.1:{port}/approve"
+        os.environ["HARNESS_APPROVAL_TOKEN"] = self.approval_token
+
+    async def _serve_approval(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        allow = False
+        try:
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 10)
+            match = re.search(rb"content-length:\s*(\d+)", head, re.I)
+            length = int(match.group(1)) if match else 0
+            if length > 100_000:
+                raise ValueError("too large")
+            body = json.loads(await asyncio.wait_for(reader.readexactly(length), 10))
+            if secrets.compare_digest(str(body.get("token", "")), self.approval_token):
+                allow = await self.request_approval(
+                    str(body.get("title", "Action"))[:200], str(body.get("detail", "")), str(body.get("cwd", "")), int(body.get("timeout") or approvals.APPROVAL_TIMEOUT_S)
+                )
+        except Exception as exc:  # noqa: BLE001 - malformed request: deny
+            log(f"[approval] {type(exc).__name__}: {exc}")
+        try:
+            data = json.dumps({"allow": allow}).encode()
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " + str(len(data)).encode() + b"\r\n\r\n" + data)
+            await writer.drain()
+            writer.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def request_approval(self, title: str, detail: str, cwd: str, timeout_s: int) -> bool:
+        """Show Allow/Deny buttons and wait. No answer in time means deny."""
+        if cwd and not self.job_running_in(cwd):
+            return False  # the job that wanted this is gone (cancelled or finished): never act for it
+        approval_id = uuid.uuid4().hex[:8]
+        future: asyncio.Future = asyncio.get_running_loop().create_future()
+        self.approvals[approval_id] = future
+        where = f"\nProject folder: {cwd}" if cwd else ""
+        text = f"🔐 **Approval needed:** {title}\n\n```\n{detail.replace('```', chr(39) * 3)[:1500]}\n```{where}\n{APPROVAL_FOOTER}"
+        msg_id = await self.ask(text, [[("✅ Allow", f"ap:{approval_id}:y"), ("⛔ Deny", f"ap:{approval_id}:n")]])
+        self.approval_meta[approval_id] = (cwd, msg_id, title)
+        try:
+            allowed = await asyncio.wait_for(future, timeout_s)
+        except asyncio.TimeoutError:
+            allowed = False
+            if msg_id:
+                await self.edit_quiet(msg_id, f"⌛ **{title}**: no answer in time, denied.")
+        finally:
+            self.approvals.pop(approval_id, None)
+            self.approval_meta.pop(approval_id, None)
+        return allowed
+
+    @staticmethod
+    def _inside(cwd: str, folder: str) -> bool:
+        a, b = cwd.replace("\\", "/").rstrip("/").lower(), folder.replace("\\", "/").rstrip("/").lower()
+        return a == b or a.startswith(b + "/")
+
+    def job_running_in(self, cwd: str) -> bool:
+        return any(self._inside(cwd, job.project["project_dir"]) for job in self.current.values())
+
+    def deny_approvals_for(self, project_dir: str) -> None:
+        """A job ended: any Allow/Deny still pending for it is answered Deny and its buttons are removed."""
+        for approval_id, (cwd, msg_id, title) in list(self.approval_meta.items()):
+            future = self.approvals.get(approval_id)
+            if cwd and future and not future.done() and self._inside(cwd, project_dir):
+                future.set_result(False)
+                self.spawn(self.edit_quiet(msg_id, f"⛔ **{title}**: denied because the job ended."))
+
+    async def edit_quiet(self, msg_id: int | None, text: str) -> None:
+        if not msg_id:
+            return
+        try:
+            await self.client.edit(self.chat_id, msg_id, text)  # editing without a keyboard removes the buttons
+        except Exception as exc:  # noqa: BLE001
+            log(f"[edit failed] {exc}")
+
+    async def handle_callback(self, cb: dict) -> None:
+        message = cb.get("message") or {}
+        if not self.authorized({"chat": message.get("chat"), "from": cb.get("from")}):
+            return
+        msg_id = message.get("message_id")
+        kind, _, rest = (cb.get("data") or "").partition(":")
+        ident, _, action = rest.partition(":")
+        toast, final = "", None
+        if kind == "ap":
+            future = self.approvals.get(ident)
+            if future is None or future.done():
+                toast, final = "Expired", "⌛ This request already ended."
+            else:
+                future.set_result(action == "y")
+                toast = final = "✅ Allowed" if action == "y" else "⛔ Denied"
+        elif kind == "q":
+            toast, final = self.handle_queue_choice(ident, action)
+        elif kind == "del":
+            toast, final = await self.handle_delete_choice(ident, action, msg_id)
+        elif kind == "delw":
+            toast, final = await self.handle_wipe_choice(ident, action)
+        await self.client.answer_callback(cb.get("id", ""), toast)
+        if final:
+            await self.edit_quiet(msg_id, final)
+
+    def find_queued(self, job_id: str) -> tuple[str, Job] | None:
+        for pid, queue in self.queues.items():
+            for job in queue:
+                if job.id == job_id:
+                    return pid, job
+        return None
+
+    def handle_queue_choice(self, job_id: str, action: str) -> tuple[str, str]:
+        found = self.find_queued(job_id)
+        if not found:
+            return "Already started", "That message already started running."
+        pid, job = found
+        queue = self.queues[pid]
+        if action == "d":
+            queue.remove(job)
+            return "Dropped", "🗑 Dropped the queued message."
+        if action == "k":
+            return "Kept", f"⏳ Queued in **{job.project['name']}**; it runs after the current job."
+        running = self.current.get(pid)
+        if running is None or running.runner is None or running.finishing:
+            return "Nothing to interrupt", "The previous job just finished; your message runs next."
+        if running.interrupted:
+            return "Already interrupting", "⏹ Already interrupting the current job."
+        queue.remove(job)
+        queue.appendleft(job)
+        job.task = (
+            f"{job.task}\n\n[Context: your previous task was interrupted by this message: \"{running.task[:400]}\". "
+            "Keep that unfinished work in mind and combine it with this new instruction where relevant.]"
+        )
+        running.interrupted = True
+        running.runner.cancel()
+        return "Interrupting", "⏹ Interrupting the current job and combining it with your new message."
+
+    async def handle_delete_choice(self, pid: str, action: str, msg_id: int | None) -> tuple[str, str | None]:
+        project = db.get_session(pid)
+        if not project:
+            return "Not found", "That project no longer exists."
+        if self.project_busy(pid):
+            return "Busy", "That project has a running or queued job. `/cancel all` it first, then `/delete` again."
+        if action == "c":
+            return "Cancelled", "Cancelled. Nothing was deleted."
+        if action == "a":
+            db.archive_session(pid)
+            return "Archived", f"📦 Archived **{project['name']}**. Its context is kept; `/use {project['id']}` restores it."
+        count = db.count_messages(pid)
+        await self.ask(
+            f"⚠️ Also wipe the saved context of **{project['name']}** from SQLite?\n"
+            f"That removes {count} turn(s) and the Claude session link for good.",
+            [[("🗑 Yes, wipe everything", f"delw:{pid}:y")], [("No, archive instead", f"delw:{pid}:n"), ("Cancel", f"delw:{pid}:c")]],
+        )
+        return "Asking…", f"Delete **{project['name']}**: waiting for your answer on its saved context."
+
+    async def handle_wipe_choice(self, pid: str, action: str) -> tuple[str, str | None]:
+        project = db.get_session(pid)
+        if not project:
+            return "Not found", "That project no longer exists."
+        if self.project_busy(pid):
+            return "Busy", "That project has a running or queued job. `/cancel all` it first."
+        if action == "y":
+            db.clear_session_messages(pid)
+            db.delete_session(pid)
+            return "Deleted", f"🗑 Deleted **{project['name']}** and wiped its saved context. Files on disk were not touched."
+        if action == "n":
+            db.archive_session(pid)
+            return "Archived", f"📦 Archived **{project['name']}** instead. Context kept; `/use {project['id']}` restores it."
+        return "Cancelled", "Cancelled. Nothing was deleted."
+
     # ------------------------------------------------------------------ loop
 
+    async def guarded_callback(self, cb: dict) -> None:
+        try:
+            await self.handle_callback(cb)
+        except Exception as exc:  # noqa: BLE001
+            log(f"[callback error] {type(exc).__name__}: {exc}")
+
     async def run(self) -> None:
+        if self.approval_server is None:
+            await self.start_approval_server()
         offset = read_offset()
         backoff = 1.0
         while True:
             try:
-                res = await self.client.call("getUpdates", {"offset": offset, "timeout": 25, "allowed_updates": ["message"]}, timeout=35, retries=0)
+                res = await self.client.call("getUpdates", {"offset": offset, "timeout": 25, "allowed_updates": ["message", "callback_query"]}, timeout=35, retries=0)
                 backoff = 1.0
             except TelegramError as exc:
                 if exc.code == 409:
@@ -345,6 +646,9 @@ class Harness:
             for update in res.get("result", []):
                 offset = update["update_id"] + 1
                 write_offset(offset)
+                if update.get("callback_query"):
+                    self.spawn(self.guarded_callback(update["callback_query"]))
+                    continue
                 msg = update.get("message") or {}
                 if not self.authorized(msg):
                     continue
@@ -377,12 +681,13 @@ def write_offset(offset: int) -> None:
 
 
 def describe_models() -> str:
+    m = router.model_settings()
     return (
-        "**Models**\n"
-        f"- Local (Ollama): `{config.LOCAL_MODEL}` for routing, naming and offline Q&A\n"
-        "- Claude Code: `haiku` (light), `sonnet` (implementation), `opus` (reviews and audits)\n"
-        f"- Antigravity: `{config.GEMINI_LIGHT_MODEL}` (light), `{config.GEMINI_HYDROGEN_MODEL}` (implementation, Claude-limit fallback)\n\n"
-        "Say `use <model>` in any message to pick one."
+        "**Models** (default routing is automatic)\n"
+        f"- Local (Ollama): `{m['local']}` for routing, naming and offline Q&A\n"
+        f"- Claude Code: `haiku`=`{m['light']}` (light), `sonnet`=`{m['standard']}` (implementation), `opus`=`{m['heavy']}` (reviews and audits)\n"
+        f"- Antigravity: `flash-lite`=`{m['gemini-light']}` (light), `hydrogen`=`{m['gemini']}` (implementation, Claude-limit fallback)\n\n"
+        "`/model <name>` pins this project, `/setmodel` changes the defaults, `use <model>` in a message is a one-off."
     )
 
 
@@ -407,6 +712,7 @@ async def amain() -> int:
         print("Error: TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be set in .env", file=sys.stderr)
         return 1
     db.init_db()
+    router.apply_local_model_setting()
     removed = engine.prune_stale_temp_projects(int(os.environ.get("TEMP_PROJECT_TTL_DAYS", "0") or 0))
     if removed:
         log(f"Pruned stale temporary projects: {', '.join(removed)}")

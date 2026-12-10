@@ -12,12 +12,14 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import urllib.request
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from shutil import which
 
+import approvals
 import config
 
 STREAM_LINE_LIMIT = 32 * 1024 * 1024  # stream-json lines can carry large tool results
@@ -179,7 +181,7 @@ def ensure_hook_settings() -> Path:
     settings = {
         "hooks": {
             "PreToolUse": [
-                {"matcher": "Bash|Write|Edit|MultiEdit|Read|NotebookEdit", "hooks": [{"type": "command", "command": command}]}
+                {"matcher": "Bash|Write|Edit|MultiEdit|Read|NotebookEdit|Grep|Glob|LS", "hooks": [{"type": "command", "command": command, "timeout": approvals.APPROVAL_TIMEOUT_S + 60}]}
             ]
         }
     }
@@ -461,20 +463,24 @@ async def stream_local(prompt: str, cwd: Path) -> AsyncIterator[Event]:
     from local_tools import select_local_tools, run_local_tool_loop
 
     tools = select_local_tools(prompt)
+    stop = threading.Event()  # set when the job is cancelled, so the worker thread stops between tool calls
 
     if tools:
         def work(emit: Callable[[Event], None]) -> str:
-            return run_local_tool_loop(prompt, cwd, tools, lambda name: emit(Event("tool", f"local tool: {name}")))
+            return run_local_tool_loop(prompt, cwd, tools, lambda name: emit(Event("tool", f"local tool: {name}")), stop=stop)
     else:
         def work(emit: Callable[[Event], None]) -> str:
             messages = [{"role": "system", "content": LOCAL_SYSTEM_PROMPT}, {"role": "user", "content": prompt}]
             return _ollama_stream_blocking(messages, lambda tok: emit(Event("text", tok)))
 
-    async for event in _thread_stream(work):
-        if event.kind == "final":
-            reply = _clean_local_output(event.text)
-            if not reply or any(m in reply.lower() for m in LOCAL_GIVE_UP_MARKERS):
-                raise WorkerError("Local model lacks the data for this request")
-            yield Event("final", reply)
-        else:
-            yield event
+    try:
+        async for event in _thread_stream(work):
+            if event.kind == "final":
+                reply = _clean_local_output(event.text)
+                if not reply or any(m in reply.lower() for m in LOCAL_GIVE_UP_MARKERS):
+                    raise WorkerError("Local model lacks the data for this request")
+                yield Event("final", reply)
+            else:
+                yield event
+    finally:
+        stop.set()

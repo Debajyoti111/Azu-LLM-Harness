@@ -153,17 +153,164 @@ class TelegramFormatTests(unittest.TestCase):
         self.assertIn("outro", rendered[-1][0])
 
 
+class FetchGuardTests(unittest.TestCase):
+    def test_private_hosts_refused(self):
+        import local_tools
+
+        for url in ("http://127.0.0.1:8080/x", "http://localhost/x", "http://192.168.1.5/", "http://169.254.169.254/"):
+            out = local_tools.execute_local_tool("fetch_url", {"url": url}, WORKSPACE, WORKSPACE)
+            self.assertIn("public websites", out, url)
+
+
+class FetchRedirectTests(unittest.TestCase):
+    def test_redirect_to_private_blocked_and_unresolvable_refused(self):
+        import urllib.error
+        import urllib.request
+
+        import local_tools
+
+        handler = local_tools._PublicOnlyRedirects()
+        req = urllib.request.Request("https://example.com/")
+        with self.assertRaises(urllib.error.URLError):
+            handler.redirect_request(req, None, 302, "Found", {}, "http://127.0.0.1:11434/api")
+        with self.assertRaises(urllib.error.URLError):
+            handler.redirect_request(req, None, 302, "Found", {}, "file:///etc/passwd")
+        self.assertFalse(local_tools._is_public_host("http://nonexistent-host.invalid/"))
+
+    def test_stopped_local_loop_does_nothing(self):
+        import threading
+
+        import local_tools
+
+        stop = threading.Event()
+        stop.set()
+        with self.assertRaises(RuntimeError):
+            local_tools.run_local_tool_loop("x", WORKSPACE, [], lambda n: None, stop=stop)
+
+
+class RouterSafetyTests(unittest.TestCase):
+    def test_setmodel_validation(self):
+        v = router.validate_model_setting
+        self.assertIsNone(v("heavy", "opus"))
+        self.assertIsNone(v("heavy", "claude-opus-5-5"))
+        self.assertIsNone(v("gemini", "gemini-4-hydrogen"))
+        self.assertIsNone(v("local", "qwen2.5-coder:7b"))
+        self.assertIsNotNone(v("heavy", "opsu"))
+        self.assertIsNotNone(v("heavy", "opus & calc"))
+        self.assertIsNotNone(v("gemini", "gpt-5"))
+
+    def test_unknown_pin_is_reported(self):
+        route = router.decide("hello there", use_llm=False, pinned="ghost-agent")
+        self.assertIn("no longer available", route.reason)
+
+
 class HookTests(unittest.TestCase):
-    def run_hook(self, tool_name, tool_input):
+    def run_hook(self, tool_name, tool_input, approver=None, cwd=None):
         env = {**os.environ, "ALLOWED_UNATTENDED_ROOT": str(WORKSPACE)}
+        env.pop("HARNESS_APPROVAL_URL", None)  # never let a bridge from another test answer for us
+        env.pop("HARNESS_APPROVAL_TOKEN", None)
+        if approver is not None:
+            env["HARNESS_APPROVAL_URL"], env["HARNESS_APPROVAL_TOKEN"] = approver
         res = subprocess.run(
             [sys.executable, str(ROOT / "critical_notify.py"), "--pretooluse"],
-            input=json.dumps({"tool_name": tool_name, "tool_input": tool_input}),
+            input=json.dumps({"tool_name": tool_name, "tool_input": tool_input, "cwd": str(cwd or WORKSPACE)}),
             capture_output=True,
             text=True,
             env=env,
         )
+        self.last_stdout = res.stdout
         return res.returncode
+
+    def fake_broker(self, allow):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        seen = []
+
+        class H(BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                data = json.dumps({"allow": allow}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *a):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        return (f"http://127.0.0.1:{server.server_address[1]}/approve", "tok"), seen
+
+    def test_outside_workspace_asks_and_follows_the_answer(self):
+        outside = {"file_path": "/etc/evil.txt", "content": "x"}
+        approver, seen = self.fake_broker(True)
+        self.assertEqual(self.run_hook("Write", outside, approver), 0)
+        self.assertIn('"permissionDecision": "allow"', self.last_stdout)
+        self.assertEqual(seen[0]["token"], "tok")
+        self.assertIn("/etc/evil.txt", seen[0]["detail"])
+        approver, _ = self.fake_broker(False)
+        self.assertEqual(self.run_hook("Write", outside, approver), 2)
+        self.assertEqual(self.run_hook("Write", outside), 2)  # no bridge running: denied
+
+    def test_destructive_command_variants_are_critical(self):
+        from critical_notify import is_critical_action
+
+        for cmd in ("rm -rf x", "rm -fr /", "rm -r -f x", "rm -Rf x", "rm --recursive --force x", "git push -f origin main",
+                    "git push origin +main", "git push --force-with-lease", "rd /s /q C:\\x", "rmdir /s x", "git clean -fdx",
+                    "Remove-Item x -Force", "Remove-Item x -Recurse", "echo hi && rm -rf build", "git reset --hard"):
+            self.assertTrue(is_critical_action("Bash", {"command": cmd})[0], cmd)
+        for cmd in ("rm file.txt", "rm -r dir", "rm -f a.txt", "git push origin main", "git status", "git clean -n", "npm test", "ls -la"):
+            self.assertFalse(is_critical_action("Bash", {"command": cmd})[0], cmd)
+
+    def test_reads_greps_and_bash_outside_workspace_are_asked(self):
+        inside = str(WORKSPACE / "a.py")
+        for tool, args in (
+            ("Read", {"file_path": "/etc/passwd"}),
+            ("Grep", {"pattern": "TODO", "path": "/etc"}),
+            ("Glob", {"pattern": "*.py", "path": "/home"}),
+            ("Read", {"file_path": "../outside.txt"}),
+            ("Bash", {"command": "cat /etc/passwd"}),
+            ("Bash", {"command": "type E:\\other\\notes.txt"}),
+            ("Bash", {"command": "cat ~/.ssh/config"}),
+            ("Grep", {"pattern": "TOKEN", "path": ".env"}),
+        ):
+            self.assertEqual(self.run_hook(tool, args), 2, (tool, args))  # no bridge running: asked, so denied
+        for tool, args in (
+            ("Read", {"file_path": inside}),
+            ("Grep", {"pattern": "TODO", "path": str(WORKSPACE)}),
+            ("Grep", {"pattern": "TODO"}),
+            ("Glob", {"pattern": "**/*.py"}),
+            ("Bash", {"command": f"cat {inside} 2>/dev/null"}),
+            ("Bash", {"command": "curl https://example.com/x"}),
+        ):
+            self.assertEqual(self.run_hook(tool, args), 0, (tool, args))
+
+    def test_gemini_guard_uses_same_path_check(self):
+        from critical_notify import outside_allowed_root
+
+        os.environ["ALLOWED_UNATTENDED_ROOT"] = str(WORKSPACE)
+        self.assertIsNotNone(outside_allowed_root("read_file", {"path": "/etc/passwd"}, str(WORKSPACE)))
+        self.assertIsNone(outside_allowed_root("read_file", {"path": "src/a.py"}, str(WORKSPACE)))
+
+    def test_long_command_is_denied_not_truncated(self):
+        approver, seen = self.fake_broker(True)
+        cmd = "echo " + "x" * 2000 + "; rm -fr /"
+        self.assertEqual(self.run_hook("Bash", {"command": cmd}, approver), 2)
+        self.assertEqual(seen, [])  # never shown as a prompt that hides the dangerous tail
+        from critical_notify import ask_user
+
+        self.assertIs(ask_user("t", "y" * 2000), False)
+
+    def test_hook_crash_blocks(self):
+        code = ("import sys, critical_notify as c\n"
+                "c.handle_pretooluse_hook = lambda raw: 1 / 0\n"
+                "sys.argv = ['x', '--pretooluse']\n"
+                "sys.exit(c.main())")
+        res = subprocess.run([sys.executable, "-c", code], cwd=str(ROOT), input="{}", capture_output=True, text=True)
+        self.assertEqual(res.returncode, 2, res.stderr)
 
     def test_blocks_and_allows(self):
         self.assertEqual(self.run_hook("Bash", {"command": "rm -rf build"}), 2)
@@ -320,9 +467,65 @@ class EngineTests(unittest.TestCase):
             finally:
                 workers.stream_antigravity = original
             self.assertEqual(fb.provider, "antigravity")
-            self.assertEqual(fb.fallbacks_used, ["antigravity"])
+            self.assertEqual(fb.fallbacks_used, ["claude/sonnet"])
         finally:
             workers.CLAUDE_COMMAND = None
+
+
+    def _fake_claude(self):
+        log = self.tmp / "claude_prompts.log"
+        fake = self.tmp / "fake_claude2.py"
+        fake.write_text(textwrap.dedent(f"""\
+            import json, sys
+            prompt = sys.stdin.read()
+            open({str(log)!r}, "a").write(json.dumps(prompt) + "\\n")
+            if sys.argv[sys.argv.index("--model") + 1] == "opus":
+                print(json.dumps({{"type": "result", "subtype": "success", "is_error": True, "result": "Claude usage limit reached"}}))
+                sys.exit(1)
+            print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "claude finished"}}))
+        """))
+        workers.CLAUDE_COMMAND = [sys.executable, str(fake)]
+        self.addCleanup(lambda: setattr(workers, "CLAUDE_COMMAND", None))
+        return log
+
+    def _patch_gemini(self, events, error=None, final=None):
+        original = workers.stream_antigravity
+
+        async def fake(prompt, cwd, model, timeout_s=None):
+            for ev in events:
+                yield ev
+            if error:
+                raise error
+            yield workers.Event("final", final or "gemini done")
+
+        workers.stream_antigravity = fake
+        self.addCleanup(lambda: setattr(workers, "stream_antigravity", original))
+
+    def test_gemini_failure_after_tool_use_is_not_repeated_by_claude(self):
+        log = self._fake_claude()
+        self._patch_gemini([workers.Event("tool", "edit_file a.py")], workers.WorkerError("crashed midway"))
+        with self.assertRaises(workers.WorkerError):
+            asyncio.run(engine.run_turn(self.project, "use hydrogen refactor it", db_path=self.db_path))
+        self.assertFalse(log.exists(), "Claude must not redo work Gemini may have half done")
+
+    def test_limit_after_tool_use_hands_over_with_a_note(self):
+        log = self._fake_claude()
+        self._patch_gemini([workers.Event("tool", "edit_file a.py")], workers.WorkerError("quota exceeded", limit=True))
+        result = asyncio.run(engine.run_turn(self.project, "use hydrogen refactor it", db_path=self.db_path))
+        self.assertEqual(result.provider, "claude")
+        self.assertIn("may have changed files", json.loads(log.read_text().splitlines()[0]))
+        stored = db.get_messages(self.project["id"], db_path=self.db_path)[-1]
+        self.assertNotIn("may have changed files", stored["prompt"])  # history keeps the user's own words
+
+    def test_claude_limit_skips_other_claude_models(self):
+        log = self._fake_claude()
+        self._patch_gemini([], final="gemini says hi")
+        events = []
+        result = asyncio.run(engine.run_turn(self.project, "use opus audit this", emit=events.append, db_path=self.db_path))
+        self.assertEqual(result.provider, "antigravity")
+        self.assertEqual(result.fallbacks_used, ["claude/opus"])
+        self.assertEqual(len(log.read_text().splitlines()), 1)  # claude/sonnet was never tried
+        self.assertTrue(any(e.kind == "warning" for e in events))
 
 
 if __name__ == "__main__":

@@ -24,3 +24,7 @@ session_history.json
 
 # Local agent registry (may contain machine-specific paths)
 agents.json
+
+# Google OAuth secrets
+client_secret*.json
+google_token.json

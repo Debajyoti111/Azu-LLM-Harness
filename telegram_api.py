@@ -177,6 +177,27 @@ class TelegramClient:
             ids.append((res.get("result") or {}).get("message_id"))
         return ids
 
+    async def send_buttons(self, chat_id: str, text: str, buttons: list[list[tuple[str, str]]], reply_to: int | None = None) -> int | None:
+        """Send one message with inline buttons ((label, callback_data) rows). Returns its message id."""
+        keyboard = [[{"text": label, "callback_data": data} for label, data in row] for row in buttons]
+        payload: dict = {"chat_id": chat_id, "disable_web_page_preview": True, "reply_markup": {"inline_keyboard": keyboard}}
+        if reply_to:
+            payload["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+        source = text.strip()[:CHUNK_SOURCE_LIMIT]
+        try:
+            res = await self.call("sendMessage", {**payload, "text": md_to_tg_html(source), "parse_mode": "HTML"})
+        except TelegramError as exc:
+            if exc.code != 400:
+                raise
+            res = await self.call("sendMessage", {**payload, "text": source[:TG_TEXT_LIMIT]})
+        return (res.get("result") or {}).get("message_id")
+
+    async def answer_callback(self, callback_id: str, text: str = "") -> None:
+        try:
+            await self.call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text[:180]}, retries=1)
+        except Exception:  # noqa: BLE001 - the tap toast is cosmetic
+            pass
+
     async def edit(self, chat_id: str, message_id: int, text: str) -> None:
         """Edit a message in place. Long text is cut to fit; 'not modified' is ignored."""
         source = text.strip() or "…"
