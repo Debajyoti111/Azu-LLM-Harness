@@ -46,6 +46,10 @@ _SEND_IT = re.compile(
     r"^\s*(?:(?:ok(?:ay)?|yes|yep|yeah|sure|please)[\s,.!]*)*(?:go ahead and |go ahead|do it and )?(?:send|do)(?:\s+(?:it|that|this|the (?:e-?mail|mail|draft)))?(?:\s+(?:now|please))?\s*[.!]?\s*$",
     re.I,
 )
+_SEND_ANYWHERE = re.compile(r"\b(?:send|resend|re-send|forward)\b.{0,40}\b(?:e-?mail|mail|message)\b", re.I)
+# The request points at an email from earlier in the chat ("the same email", "send it again"): only Claude can
+# rebuild it (it may carry attachments the form cannot see), so this is handed over with that reason.
+_EARLIER_EMAIL = re.compile(r"\b(?:same|again|previous|earlier|last)\b", re.I)
 _FOLLOWUP_FIELD = re.compile(r"\b(?:cc|bcc|subject|body)\b", re.I)
 _BARE_ADDRESS = re.compile(r"^\s*" + EMAIL_RE.pattern + r"\s*\.?\s*$")
 
@@ -77,6 +81,8 @@ def _raw_intent(task: str) -> str | None:
         return "draft_email"
     if _SEND.search(task) or (_SEND_VERB.search(task) and (EMAIL_RE.search(task) or _MAILISH.search(task))):
         return "send_email"
+    if _SEND_ANYWHERE.search(task):  # "using the local model, can you send the same email?"
+        return "send_email"
     return None
 
 
@@ -93,6 +99,8 @@ def classify(task: str, pending: dict | None = None) -> tuple[str | None, str]:
     hit = FORM_CLAUDE_ONLY.search(EMAIL_RE.sub(" ", task))
     if hit:
         return None, f"needs Claude ({hit.group(0).strip().lower()[:30]})"
+    if intent != "email_followup" and _EARLIER_EMAIL.search(task) and intent in ("send_email", "draft_email"):
+        return None, "needs Claude (it refers to an earlier email)"
     return intent, ""
 
 

@@ -520,6 +520,13 @@ async def stream_local(prompt: str, cwd: Path) -> AsyncIterator[Event]:
         intent, _why = local_forms.classify(task, local_forms.parse_pending(local_forms.history_entries(prompt)))
     from harness import router
 
+    if not intent and router.google_action(task):
+        # A mail/calendar/Drive request the form path does not cover: say why plainly instead of letting the
+        # model improvise a refusal (it used to echo old chat text such as "the local model has no mail access").
+        capable, why = router.local_capable(task)
+        if not capable:
+            raise WorkerError(why or "this Google request needs Claude")
+
     web = not intent and router.local_web_lookup(task)
     tools = [] if intent or web else select_local_tools(task)
 

@@ -237,7 +237,7 @@ def execute_local_tool(name: str, args: dict, project_dir: Path, allowed_root: P
 
         if name in google_tools.TOOL_NAMES:
             if not google_auth.is_configured():
-                return f"Error: Google is not connected. {google_auth.RELOGIN_HINT}"
+                return "Error: Google isn't signed in: run python -m harness.google_auth login"
             return google_tools.call_tool(name, args)  # approvals and rate limits are enforced inside
 
         return f"Error: unknown tool '{name}'"

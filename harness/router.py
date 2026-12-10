@@ -119,7 +119,7 @@ def local_capable(task: str, pending: dict | None = None) -> tuple[bool, str]:
         return False, why
     if intent:
         if not google_auth.is_configured():
-            return False, "Google is not connected"
+            return False, GOOGLE_SIGN_IN_LINE
         return True, f"form: {intent}"
     if google_read_only(task):
         return True, "simple Google read"
@@ -149,10 +149,27 @@ def local_web_lookup(task: str) -> bool:
     return not MULTISTEP_PATTERN.search(task)
 
 
+_MY_GOOGLE = re.compile(
+    r"\b(?:gmail|google (?:calendar|drive)|(?:my|the user's) (?:e-?mails?|mail|inbox|calendar|drive|google drive|meetings|schedule)|inbox)\b",
+    re.I,
+)
+GOOGLE_SIGN_IN_LINE = "Google isn't signed in: run python -m harness.google_auth login"
+
+
+def google_action(task: str, pending: dict | None = None) -> bool:
+    """True when the request asks an agent to read or change the user's Gmail/Calendar/Drive (not a how-to question)."""
+    from harness import local_forms
+
+    intent, why = local_forms.classify(task, pending)
+    if intent or why:
+        return True
+    return bool(_MY_GOOGLE.search(task))
+
+
 def needs_action(task: str, pending: dict | None = None) -> bool:
     """True when the task needs tools/files/web/Google writes and so must not go to the local model."""
     capable, why = local_capable(task, pending)
-    if why == "Google is not connected":
+    if why == GOOGLE_SIGN_IN_LINE:
         return True  # a Google write with no login: only Claude's own tooling can say so usefully
     if not capable and local_web_lookup(task):
         return False

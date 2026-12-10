@@ -15,7 +15,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from harness import config, db, local_forms, router, workers
+from harness import google_auth, config, db, local_forms, router, workers
 from harness.critical_notify import send_alert
 from harness.workers import Event, WorkerError
 
@@ -296,6 +296,11 @@ async def run_turn(
         router.decide, task, force, tier, claude_model, gemini_model, True, list(registry), project.get("pinned_model"), pending
     )
     await _emit(emit, Event("status", f"Route: {route.label()} · {route.reason}", {"route": route.label(), "provider": route.provider}))
+
+    # Gmail/Calendar/Drive with no Google login: every agent would fail (or guess), so answer the fix in one line.
+    if not google_auth.is_configured() and router.google_action(task, pending):
+        await _emit(emit, Event("final", router.GOOGLE_SIGN_IN_LINE))
+        return TurnResult("harness", "", router.GOOGLE_SIGN_IN_LINE, route, time.monotonic() - started)
 
     project_dir = Path(project["project_dir"])
     if not project_dir.is_dir():

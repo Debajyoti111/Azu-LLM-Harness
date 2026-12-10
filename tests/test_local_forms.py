@@ -78,7 +78,7 @@ class GateTests(Env):
         with mock.patch("harness.google_auth.is_configured", return_value=False):
             for task, _ in self.CASES:
                 self.assertFalse(router.local_capable(task)[0], task)
-            self.assertEqual(router.local_capable("block tomorrow 3pm for 1 hour")[1], "Google is not connected")
+            self.assertEqual(router.local_capable("block tomorrow 3pm for 1 hour")[1], router.GOOGLE_SIGN_IN_LINE)
             self.assertEqual(router.decide("block tomorrow 3pm for 1 hour", use_llm=False).provider, "claude")
 
     def test_follow_ups_need_a_pending_draft(self):

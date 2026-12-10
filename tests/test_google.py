@@ -700,7 +700,7 @@ class WiringTests(GoogleTestBase):
         self.assertTrue(out.startswith("Error:"))
         self.assertIn("denied", out)
         self.token_file.unlink()
-        self.assertIn("not connected", local_tools.execute_local_tool("gmail_search", {"query": "x"}, ROOT, ROOT))
+        self.assertIn("Google isn't signed in: run python -m harness.google_auth login", local_tools.execute_local_tool("gmail_search", {"query": "x"}, ROOT, ROOT))
 
     def test_workers_adds_mcp_config_only_when_configured(self):
         cfg = self.tmp / "mcp.json"
