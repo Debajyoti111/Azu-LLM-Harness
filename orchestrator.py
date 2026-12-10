@@ -150,15 +150,21 @@ def _extract_tool_calls(msg: dict) -> list[tuple[str, dict]]:
         return calls
 
     content = str(msg.get("content", "")).strip()
-    if content.startswith("{") and content.endswith("}"):
+    decoder = json.JSONDecoder()
+    idx = 0
+    while idx < len(content):
+        brace = content.find("{", idx)
+        if brace == -1:
+            break
         try:
-            parsed = json.loads(content)
+            parsed, end = decoder.raw_decode(content, brace)
+            idx = end
             if isinstance(parsed, dict) and "name" in parsed:
                 args = parsed.get("arguments") or {}
                 if isinstance(args, dict):
                     calls.append((str(parsed["name"]), args))
         except json.JSONDecodeError:
-            pass
+            idx = brace + 1
     return calls
 
 
