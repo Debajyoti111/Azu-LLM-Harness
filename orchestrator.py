@@ -334,8 +334,9 @@ def main() -> int:
     if provider == "local":
         try:
             reply = run_local(args.task, args.model, project_dir)
-            if "unable to access" in reply.lower() or "cannot access" in reply.lower():
-                raise RuntimeError("Local model lacks workspace/tool access")
+            low = reply.lower()
+            if any(m in low for m in ("unable to access", "cannot access", "insufficient data", "no instant results")):
+                raise RuntimeError("Local model lacks workspace or web search data")
             print(reply)
             return 0
         except Exception as exc:
