@@ -13,6 +13,7 @@ import urllib.request
 from pathlib import Path
 
 from critical_notify import is_critical_action, send_alert
+from local_tools import TOOL_SCHEMAS, execute_local_tool
 
 
 def load_dotenv(env_path: Path) -> None:
@@ -45,23 +46,16 @@ TIER_POLICY: dict[str, tuple[str, str, str]] = {
 ROUTER_SYSTEM_PROMPT = """You are a cost-aware 3-tier task router. Classify the user's request and return ONLY valid JSON:
 {"tier": "light" | "standard" | "heavy", "provider": "local" | "claude" | "antigravity", "reason": "<short reason>"}
 
-CRITICAL: "local" has NO filesystem, directory, or web access. Any request involving a directory, folder, file, repo, codebase, project, or URL MUST use "claude" or "antigravity", NEVER "local".
-
 Tier rules (strictly use the lightest tier that fits):
-- "light": Summarizing, fetching/presenting website data, simple text generation, data analysis, quick Q&A.
-  - Use provider "local" ONLY for pure Q&A, explanations, or text generation with NO files, directories, or web.
-  - Use provider "claude" (Haiku) or "antigravity" (Flash-Lite) whenever files, directories, repos, shell, or web fetch are needed.
+- "light": Summarizing, listing/reading files or directories, fetching/presenting website data, simple text generation, data analysis, quick Q&A, or small single-file edits.
+  - Use provider "local" by default for light tasks (local Ollama has list_dir, read_file, write_file, edit_file, and fetch_url tools).
+  - Use provider "claude" (Haiku) or "antigravity" (Flash-Lite) only if shell/git commands are needed.
   - NEVER pick "heavy" or "standard" for summarizing, text generation, or simple data analysis.
-- "standard": ALL implementation tasks — writing features, coding, bug fixes, writing tests, or routine refactors.
+- "standard": ALL multi-file implementation tasks — writing features, coding, bug fixes, writing tests, or routine refactors.
   - Use provider "claude" (Sonnet) or "antigravity" (Gemini Hydrogen).
 - "heavy": ONLY heavy architecture/design reviews, security auditing, implementation reviews, and design improvement proposals.
   - NEVER pick "heavy" (Claude Opus) for implementation tasks; implementation ALWAYS goes to "standard" (Sonnet / Gemini Hydrogen).
 """
-
-NEEDS_WORKSPACE_PATTERN = re.compile(
-    r"(?:\b(?:directory|folder|file|files|repo|repository|codebase|project|workspace|path|summarize\s+(?:this|the|my)?\s*(?:dir|folder|repo|project|workspace)|website|url)\b|https?://|[a-z]:\\)",
-    re.I,
-)
 
 CLAUDE_LIMIT_MARKERS = ("rate limit", "usage limit", "limit reached", "quota", "429", "too many requests")
 
@@ -85,11 +79,13 @@ def extract_prompt_override(task: str) -> dict[str, str]:
     return {}
 
 
-def call_ollama(model: str, messages: list[dict], json_mode: bool = False) -> str:
-    """Send a chat request to the local Ollama server and return the assistant message."""
+def call_ollama_raw(model: str, messages: list[dict], json_mode: bool = False, tools: list[dict] | None = None) -> dict:
+    """Send a chat request to the local Ollama server and return the message object."""
     payload: dict = {"model": model, "messages": messages, "stream": False}
     if json_mode:
         payload["format"] = "json"
+    if tools:
+        payload["tools"] = tools
 
     req = urllib.request.Request(
         OLLAMA_URL,
@@ -100,9 +96,14 @@ def call_ollama(model: str, messages: list[dict], json_mode: bool = False) -> st
     try:
         with urllib.request.urlopen(req, timeout=120) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            return data["message"]["content"].strip()
+            return data["message"]
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Ollama unreachable at {OLLAMA_URL}: {exc}") from exc
+
+
+def call_ollama(model: str, messages: list[dict], json_mode: bool = False) -> str:
+    """Send a chat request to Ollama and return the text content."""
+    return str(call_ollama_raw(model, messages, json_mode=json_mode).get("content", "")).strip()
 
 
 def route_task(task: str, model: str) -> tuple[str, str, str]:
@@ -123,16 +124,58 @@ def route_task(task: str, model: str) -> tuple[str, str, str]:
             tier = "light"
         if provider not in {"local", "claude", "antigravity"}:
             provider = TIER_POLICY[tier][0]
-        if provider == "local" and NEEDS_WORKSPACE_PATTERN.search(task):
-            provider = "claude"
         return tier, provider, str(parsed.get("reason", ""))
     except json.JSONDecodeError:
         return "light", "local", "Router returned non-JSON; falling back to local."
 
 
-def run_local(task: str, model: str) -> str:
-    """Execute the task directly on the local Ollama model."""
-    return call_ollama(model, [{"role": "user", "content": task}])
+def _extract_tool_calls(msg: dict) -> list[tuple[str, dict]]:
+    """Extract tool calls from Ollama native tool_calls or JSON-in-content fallback."""
+    calls: list[tuple[str, dict]] = []
+    for tc in msg.get("tool_calls") or []:
+        fn = tc.get("function") or {}
+        args = fn.get("arguments") or {}
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except json.JSONDecodeError:
+                args = {}
+        calls.append((str(fn.get("name", "")), args))
+    if calls:
+        return calls
+
+    content = str(msg.get("content", "")).strip()
+    if content.startswith("{") and content.endswith("}"):
+        try:
+            parsed = json.loads(content)
+            if isinstance(parsed, dict) and "name" in parsed:
+                args = parsed.get("arguments") or {}
+                if isinstance(args, dict):
+                    calls.append((str(parsed["name"]), args))
+        except json.JSONDecodeError:
+            pass
+    return calls
+
+
+def run_local(task: str, model: str, project_dir: Path) -> str:
+    """Execute the task on Ollama with read/write file and web tools."""
+    messages: list[dict] = [
+        {
+            "role": "system",
+            "content": f"You are a local assistant working in '{project_dir}'. Use tools (list_dir, read_file, write_file, edit_file, fetch_url) when inspecting files or URLs, then answer concisely in plain prose.",
+        },
+        {"role": "user", "content": task},
+    ]
+    for _ in range(6):
+        msg = call_ollama_raw(model, messages, tools=TOOL_SCHEMAS)
+        messages.append(msg)
+        tool_calls = _extract_tool_calls(msg)
+        if not tool_calls:
+            return str(msg.get("content", "")).strip()
+        for name, args in tool_calls:
+            result = execute_local_tool(name, args, project_dir, ALLOWED_UNATTENDED_ROOT)
+            messages.append({"role": "tool", "content": result})
+    return str(messages[-1].get("content", "")).strip()
 
 
 def run_claude(task: str, project_dir: Path, unattended: bool, model_alias: str) -> str:
@@ -261,7 +304,7 @@ def main() -> int:
 
     if provider == "local":
         try:
-            reply = run_local(args.task, args.model)
+            reply = run_local(args.task, args.model, project_dir)
             if "unable to access" in reply.lower() or "cannot access" in reply.lower():
                 raise RuntimeError("Local model lacks workspace/tool access")
             print(reply)
