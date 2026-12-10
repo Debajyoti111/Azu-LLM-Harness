@@ -184,8 +184,15 @@ def main() -> int:
                     send_telegram(
                         token,
                         chat_id,
-                        "LLM Orchestrator ready. Send any task (or prefix with `use sonnet`, `use haiku`, `use opus`, `use local`, `use hydrogen`).",
+                        "Unified AI Harness ready. Send any task (auto-routed across Claude & Antigravity with shared context).\nCommands: `/models`, `/history`, `/forget <n>`, `/new` or `/clear`.",
                     )
+                    continue
+
+                if text.lower() in {"/new", "/clear", "/history"} or re.match(r"^/(?:forget|delete)\s+\d+$", text, re.I):
+                    if text.lower() in {"/new", "/clear"}:
+                        pending_reroute = None
+                    _, _, out = run_orchestrator_live(token, chat_id, None, text, DEFAULT_PROJECT)
+                    send_telegram(token, chat_id, out or "Done.")
                     continue
 
                 if pending_reroute and text.lower() in {"yes", "y", "ok", "reroute", "claude", "antigravity"}:
