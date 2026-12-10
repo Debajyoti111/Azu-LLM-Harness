@@ -9,7 +9,7 @@ Copy the template config to `%USERPROFILE%\.openclaw\openclaw.json`:
 
 ```powershell
 New-Item -ItemType Directory -Path "$env:USERPROFILE\.openclaw" -Force | Out-Null
-Copy-Item "E:\Personal_Projects\LLM Orchestrator\openclaw\openclaw.template.json" "$env:USERPROFILE\.openclaw\openclaw.json"
+Copy-Item "E:\Personal_Projects\LLM Orchestrator\integrations\openclaw\openclaw.template.json" "$env:USERPROFILE\.openclaw\openclaw.json"
 ```
 
 Edit `%USERPROFILE%\.openclaw\openclaw.json` and replace `REPLACE_WITH_BOTFATHER_TOKEN` with your `@BotFather` token.

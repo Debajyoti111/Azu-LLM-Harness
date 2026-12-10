@@ -10,8 +10,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 
-import config
-import db
+from harness import config, db
 
 # Defaults; each can be changed from Telegram with /setmodel and is stored in SQLite.
 MODEL_SETTING_DEFAULTS: dict[str, str] = {

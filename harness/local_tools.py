@@ -9,7 +9,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from critical_notify import SENSITIVE_PATH_PATTERN, is_critical_action, send_alert
+from harness.critical_notify import SENSITIVE_PATH_PATTERN, is_critical_action, send_alert
 
 MAX_TEXT_CHARS = 12000
 
@@ -106,7 +106,7 @@ def _resolve_scoped(raw_path: str, project_dir: Path, allowed_root: Path) -> Pat
     try:
         resolved.relative_to(allowed_root.resolve())
     except ValueError:
-        from critical_notify import ask_user
+        from harness.critical_notify import ask_user
 
         if not ask_user(
             "Local model wants a path outside your workspace",
@@ -288,7 +288,7 @@ def extract_tool_calls(msg: dict) -> list[tuple[str, dict]]:
 
 
 def _ollama_chat(messages: list[dict], tools: list[dict] | None = None, timeout: int = 180) -> dict:
-    import config
+    from harness import config
 
     payload: dict = {
         "model": config.LOCAL_MODEL,
@@ -311,7 +311,7 @@ def _ollama_chat(messages: list[dict], tools: list[dict] | None = None, timeout:
 
 def run_local_tool_loop(task: str, project_dir: Path, tools: list[dict], on_tool, max_steps: int = 4, stop=None) -> str:
     """Let the local model call scoped file/URL tools, then return its final answer text."""
-    import config
+    from harness import config
 
     messages: list[dict] = [
         {

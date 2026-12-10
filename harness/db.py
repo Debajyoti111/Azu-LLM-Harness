@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-DEFAULT_DB_PATH = Path(__file__).resolve().parent / "harness.db"
+DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "harness.db"  # repo root, as before the move
 MAX_HISTORY_TURNS = 12
 MAX_HISTORY_CHARS = 12000
 MAX_STORED_PROMPT = 8000

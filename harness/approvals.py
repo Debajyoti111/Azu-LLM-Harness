@@ -11,7 +11,7 @@ import os
 import urllib.error
 import urllib.request
 
-import config  # noqa: F401  (loads .env first so APPROVAL_TIMEOUT_S matches the bridge)
+from harness import config  # noqa: F401  (loads .env first so APPROVAL_TIMEOUT_S matches the bridge)
 
 APPROVAL_TIMEOUT_S = int(os.environ.get("APPROVAL_TIMEOUT_S", "600"))
 

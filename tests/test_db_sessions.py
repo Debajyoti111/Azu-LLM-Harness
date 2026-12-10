@@ -1,9 +1,12 @@
 """Unit tests for the SQLite session and cross-model context store."""
 
 import tempfile
+import unittest
 from pathlib import Path
 
-from db import (
+import tests.helpers  # noqa: F401  (isolated test config)
+
+from harness.db import (
     append_message,
     clear_session_messages,
     create_session,
@@ -47,6 +50,11 @@ def main() -> int:
         assert len(list_sessions(db_path)) == 1
         print("[PASS] All SQLite session & context tests passed.")
     return 0
+
+
+class DbSessionScriptTest(unittest.TestCase):
+    def test_session_and_context_flow(self):
+        self.assertEqual(main(), 0)
 
 
 if __name__ == "__main__":

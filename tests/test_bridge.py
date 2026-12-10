@@ -11,10 +11,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from tests.helpers import temp_db
 
-import config
-import db
-import telegram_bridge
-from telegram_api import TelegramClient
+from harness import config, db, telegram_bridge
+from harness.telegram_api import TelegramClient
 
 
 class FakeTelegram:
@@ -168,7 +166,7 @@ class ApprovalTests(unittest.TestCase):
         async def scenario():
             runner = asyncio.create_task(harness.run())
             await wait_for(lambda: os.environ.get("HARNESS_APPROVAL_URL"))
-            import approvals
+            from harness import approvals
 
             # The hook runs in another process; a thread stands in for it here.
             call = asyncio.create_task(asyncio.to_thread(approvals.request_approval, "Write outside", "Write E:\\x.txt", "", wait))
@@ -192,7 +190,7 @@ class ApprovalTests(unittest.TestCase):
         self.assertIs(self.run_approval(None, wait=1), False)
 
     def test_no_bridge_returns_none(self):
-        import approvals
+        from harness import approvals
 
         saved = {k: os.environ.pop(k, None) for k in ("HARNESS_APPROVAL_URL", "HARNESS_APPROVAL_TOKEN")}
         try:
@@ -211,7 +209,7 @@ class ApprovalTests(unittest.TestCase):
         async def scenario():
             runner = asyncio.create_task(harness.run())
             await wait_for(lambda: os.environ.get("HARNESS_APPROVAL_URL"))
-            import approvals
+            from harness import approvals
 
             os.environ["HARNESS_APPROVAL_TOKEN"] = "wrong"
             try:
@@ -421,7 +419,7 @@ class JobLifecycleTests(unittest.TestCase):
         async def scenario():
             runner = asyncio.create_task(harness.run())
             await wait_for(lambda: os.environ.get("HARNESS_APPROVAL_URL"))
-            import approvals
+            from harness import approvals
 
             fake.push("use slow one")
             await wait_for(lambda: any("hi" in e["text"] for e in fake.edits))

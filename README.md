@@ -2,12 +2,12 @@
 
 One Telegram chat for all your local agents: **Claude Code**, **Antigravity (Gemini)**, **local Ollama**, and any CLI agent you add in `agents.json`. Each project keeps its own context and folder, jobs stream live progress, and a request with no project gets a temporary project that the local model names for you.
 
-See [DESIGN.md](DESIGN.md) for how it works and [AUDIT.md](AUDIT.md) for the review that led to this design.
+See [docs/DESIGN.md](docs/DESIGN.md) for how it works and [docs/AUDIT.md](docs/AUDIT.md) for the review that led to this design.
 
 ## Quick start (Telegram)
 
 1. Copy `.env.example` to `.env` and set `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` (and ideally `TELEGRAM_USER_ID`).
-2. `.\start-orchestrator.ps1` (starts Ollama and the bridge; add `-WithOpenClaw` only if OpenClaw uses a different bot).
+2. `.\scripts\start-orchestrator.ps1` (starts Ollama and the bridge; add `-WithOpenClaw` only if OpenClaw uses a different bot).
 3. Message the bot: `fix the failing tests in E:\Personal_Projects\my-app`, `use opus review the auth design`, or just `build me a CLI that renames photos by date`. Send `/help` for commands.
 
 ## Tests
@@ -16,16 +16,32 @@ See [DESIGN.md](DESIGN.md) for how it works and [AUDIT.md](AUDIT.md) for the rev
 python -m unittest discover -s tests -t .
 ```
 
+## Layout
+
+```
+harness/        the Python package (run the bridge with `python -m harness.telegram_bridge`)
+scripts/        install.ps1, start-orchestrator.ps1, stop-orchestrator.ps1
+docs/           DESIGN.md, AUDIT.md, GOOGLE_SETUP.md, local_rules.md
+integrations/   openclaw/ (config template + skill), claude/ (hook example), instructions/ (per-agent setup notes)
+tests/          unittest suite
+orchestrator.py thin CLI shim for harness.orchestrator (the OpenClaw skill calls it by path)
+```
+
+Runtime state stays at the repo root: `.env`, `agents.json`, `harness.db` and `.harness/`.
+
 ## Files
-- `telegram_bridge.py` — async Telegram front end (commands, per-project job queues, live progress, `/cancel`).
-- `engine.py` — project resolution, temp projects and naming, running a turn with fallback.
-- `router.py` — `use X` overrides, keyword heuristics, Ollama classifier.
-- `workers.py` — streaming workers for Claude Code, Antigravity, Ollama and custom CLI agents.
-- `telegram_api.py` — Bot API client, Markdown→HTML, throttled live message.
-- `db.py` — SQLite projects and transcripts. `config.py` — settings from `.env`.
-- `critical_notify.py` — alerts plus the blocking Claude Code `PreToolUse` hook.
-- `orchestrator.py` — command-line entry point (also used by the OpenClaw skill).
-- `install.ps1` — Installs Claude Code, OpenClaw, Antigravity Python SDK, and pulls the local router model (`qwen2.5-coder:7b`).
+- `harness/telegram_bridge.py` — async Telegram front end (commands, per-project job queues, live progress, `/cancel`).
+- `harness/engine.py` — project resolution, temp projects and naming, running a turn with fallback.
+- `harness/router.py` — `use X` overrides, keyword heuristics, Ollama classifier.
+- `harness/workers.py` — streaming workers for Claude Code, Antigravity, Ollama and custom CLI agents.
+- `harness/telegram_api.py` — Bot API client, Markdown→HTML, throttled live message.
+- `harness/db.py` — SQLite projects and transcripts. `harness/config.py` — settings from `.env`.
+- `harness/approvals.py` — Allow/Deny approval requests routed through the bridge.
+- `harness/critical_notify.py` — alerts plus the blocking Claude Code `PreToolUse` hook.
+- `harness/antigravity_worker.py` — one Antigravity (Gemini) turn in its own process.
+- `harness/local_tools.py` — the local model's tools (files, shell, web) and tool loop.
+- `harness/orchestrator.py` — command-line entry point; `orchestrator.py` at the root forwards to it.
+- `scripts/install.ps1` — Installs Claude Code, OpenClaw, Antigravity Python SDK, and pulls the local router model (`qwen2.5-coder:7b`).
 
 ## Setup Steps
 
@@ -36,7 +52,7 @@ python -m unittest discover -s tests -t .
 
 2. **Run the setup wrapper** in PowerShell from this folder:
    ```powershell
-   .\install.ps1
+   .\scripts\install.ps1
    ```
    *(Optional: pass `-UseNativeClaudeInstaller` to use `irm https://claude.ai/install.ps1 | iex` instead of npm.)*
 
@@ -58,7 +74,7 @@ python -m unittest discover -s tests -t .
 
 5. **Connect Telegram via OpenClaw (for mobile orchestration):**
    - Create a bot with `@BotFather` on Telegram and copy your bot token.
-   - Copy `openclaw\openclaw.template.json` to `%USERPROFILE%\.openclaw\openclaw.json` (or run `npx openclaw@latest` / `openclaw configure --section channels`) and paste your `botToken`.
+   - Copy `integrations\openclaw\openclaw.template.json` to `%USERPROFILE%\.openclaw\openclaw.json` (or run `npx openclaw@latest` / `openclaw configure --section channels`) and paste your `botToken`.
    - Start the gateway and verify the skill:
      ```powershell
      openclaw skills list
@@ -81,4 +97,4 @@ python -m unittest discover -s tests -t .
 - **Models.** Default is auto routing. `/model <opus|sonnet|haiku|hydrogen|flash-lite|local|claude|antigravity|agent>` pins the active project, `/model auto` unpins. `/setmodel` lists and changes the default model ids used by auto routing. A pinned model is always used; if it hits a usage limit or fails you get a warning and the next safest option runs.
 - **Fallbacks.** A usage limit on Claude skips the other Claude models (same account) and goes to Gemini. Tool-using agents that already edited files are only replaced on a limit, and the next agent is told to check the current state first.
 - **Deleting.** `/delete [name|id]` (refused while the project has running or queued jobs) asks *Delete / Archive / Cancel*; choosing Delete asks again before wiping the project's saved context in SQLite (or archives it instead, keeping context). Files on disk are never touched.
-- **Web.** Claude Code has `WebSearch`/`WebFetch`; the local model has `web_search` and `fetch_url` (public hosts only, redirects re-checked). Gmail, Calendar and Drive are not built yet: see `GOOGLE_SETUP.md`.
+- **Web.** Claude Code has `WebSearch`/`WebFetch`; the local model has `web_search` and `fetch_url` (public hosts only, redirects re-checked). Gmail, Calendar and Drive are not built yet: see [docs/GOOGLE_SETUP.md](docs/GOOGLE_SETUP.md).

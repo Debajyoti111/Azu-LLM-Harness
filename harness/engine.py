@@ -15,12 +15,9 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-import config
-import db
-import router
-import workers
-from critical_notify import send_alert
-from workers import Event, WorkerError
+from harness import config, db, router, workers
+from harness.critical_notify import send_alert
+from harness.workers import Event, WorkerError
 
 EmitFn = Callable[[Event], Awaitable[None] | None]
 

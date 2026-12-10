@@ -13,12 +13,8 @@ from pathlib import Path
 
 from tests.helpers import ROOT, WORKSPACE, temp_db
 
-import config
-import db
-import engine
-import router
-import workers
-from telegram_api import TG_TEXT_LIMIT, chunk_markdown, md_to_tg_html, render_chunks
+from harness import config, db, engine, router, workers
+from harness.telegram_api import TG_TEXT_LIMIT, chunk_markdown, md_to_tg_html, render_chunks
 
 
 class DbTests(unittest.TestCase):
@@ -155,7 +151,7 @@ class TelegramFormatTests(unittest.TestCase):
 
 class FetchGuardTests(unittest.TestCase):
     def test_private_hosts_refused(self):
-        import local_tools
+        from harness import local_tools
 
         for url in ("http://127.0.0.1:8080/x", "http://localhost/x", "http://192.168.1.5/", "http://169.254.169.254/"):
             out = local_tools.execute_local_tool("fetch_url", {"url": url}, WORKSPACE, WORKSPACE)
@@ -167,7 +163,7 @@ class FetchRedirectTests(unittest.TestCase):
         import urllib.error
         import urllib.request
 
-        import local_tools
+        from harness import local_tools
 
         handler = local_tools._PublicOnlyRedirects()
         req = urllib.request.Request("https://example.com/")
@@ -180,7 +176,7 @@ class FetchRedirectTests(unittest.TestCase):
     def test_stopped_local_loop_does_nothing(self):
         import threading
 
-        import local_tools
+        from harness import local_tools
 
         stop = threading.Event()
         stop.set()
@@ -212,7 +208,7 @@ class HookTests(unittest.TestCase):
         if approver is not None:
             env["HARNESS_APPROVAL_URL"], env["HARNESS_APPROVAL_TOKEN"] = approver
         res = subprocess.run(
-            [sys.executable, str(ROOT / "critical_notify.py"), "--pretooluse"],
+            [sys.executable, str(ROOT / "harness" / "critical_notify.py"), "--pretooluse"],
             input=json.dumps({"tool_name": tool_name, "tool_input": tool_input, "cwd": str(cwd or WORKSPACE)}),
             capture_output=True,
             text=True,
@@ -256,7 +252,7 @@ class HookTests(unittest.TestCase):
         self.assertEqual(self.run_hook("Write", outside), 2)  # no bridge running: denied
 
     def test_destructive_command_variants_are_critical(self):
-        from critical_notify import is_critical_action
+        from harness.critical_notify import is_critical_action
 
         for cmd in ("rm -rf x", "rm -fr /", "rm -r -f x", "rm -Rf x", "rm --recursive --force x", "git push -f origin main",
                     "git push origin +main", "git push --force-with-lease", "rd /s /q C:\\x", "rmdir /s x", "git clean -fdx",
@@ -289,7 +285,7 @@ class HookTests(unittest.TestCase):
             self.assertEqual(self.run_hook(tool, args), 0, (tool, args))
 
     def test_gemini_guard_uses_same_path_check(self):
-        from critical_notify import outside_allowed_root
+        from harness.critical_notify import outside_allowed_root
 
         os.environ["ALLOWED_UNATTENDED_ROOT"] = str(WORKSPACE)
         self.assertIsNotNone(outside_allowed_root("read_file", {"path": "/etc/passwd"}, str(WORKSPACE)))
@@ -300,12 +296,12 @@ class HookTests(unittest.TestCase):
         cmd = "echo " + "x" * 2000 + "; rm -fr /"
         self.assertEqual(self.run_hook("Bash", {"command": cmd}, approver), 2)
         self.assertEqual(seen, [])  # never shown as a prompt that hides the dangerous tail
-        from critical_notify import ask_user
+        from harness.critical_notify import ask_user
 
         self.assertIs(ask_user("t", "y" * 2000), False)
 
     def test_hook_crash_blocks(self):
-        code = ("import sys, critical_notify as c\n"
+        code = ("import sys\nfrom harness import critical_notify as c\n"
                 "c.handle_pretooluse_hook = lambda raw: 1 / 0\n"
                 "sys.argv = ['x', '--pretooluse']\n"
                 "sys.exit(c.main())")

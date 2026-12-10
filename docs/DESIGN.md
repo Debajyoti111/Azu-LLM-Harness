@@ -7,7 +7,7 @@ One Telegram chat that drives every local agent (Claude Code, Antigravity/Gemini
 ## 2. Architecture
 
 ```text
-Telegram  ──long poll──►  telegram_bridge.py  (asyncio, never blocks)
+Telegram  ──long poll──►  harness/telegram_bridge.py  (asyncio, never blocks)
                               │  commands answered instantly
                               │  engine.resolve_project(): #tag → path → active → new temp project
                               ▼
@@ -19,7 +19,7 @@ Telegram  ──long poll──►  telegram_bridge.py  (asyncio, never blocks)
                        ├─ context: Claude --resume <session_id>, other agents get recent turns from SQLite
                        ├─ workers.*  (async generators of Events, each agent in its own process)
                        │     claude      claude -p --output-format stream-json (prompt on stdin, PreToolUse guard)
-                       │     antigravity antigravity_worker.py (own process + cwd)
+                       │     antigravity harness/antigravity_worker.py (own process + cwd)
                        │     local       Ollama streaming, or the scoped file/URL tool loop
                        │     <custom>    any CLI from agents.json
                        ├─ fallback chain: claude ⇄ antigravity, local → claude → antigravity
@@ -30,7 +30,7 @@ Telegram  ──long poll──►  telegram_bridge.py  (asyncio, never blocks)
                      Final answer: a new reply (so Telegram notifies you)
 ```
 
-`orchestrator.py` is a thin CLI over the same engine (used by the OpenClaw skill and for testing).
+`harness/orchestrator.py` (also reachable as the root `orchestrator.py` shim) is a thin CLI over the same engine (used by the OpenClaw skill and for testing).
 
 ## 3. Projects
 
@@ -71,7 +71,7 @@ Existing databases are migrated in place (new columns are added on startup).
 
 ## 5. Safety
 
-- Unattended Claude runs use `--permission-mode dontAsk --allowedTools …` **plus** a `PreToolUse` hook (`critical_notify.py --pretooluse`) that blocks and alerts on destructive commands, secret-file reads, and writes outside `ALLOWED_UNATTENDED_ROOT`.
+- Unattended Claude runs use `--permission-mode dontAsk --allowedTools …` **plus** a `PreToolUse` hook (`harness/critical_notify.py --pretooluse`) that blocks and alerts on destructive commands, secret-file reads, and writes outside `ALLOWED_UNATTENDED_ROOT`.
 - Local tools are confined to the root and cannot read secret files.
 - Projects outside the root run without pre-approved tools and send an alert.
 - Optional `TELEGRAM_USER_ID` restricts control to one Telegram account even in a group.

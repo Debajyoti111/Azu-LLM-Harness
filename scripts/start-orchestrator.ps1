@@ -52,14 +52,14 @@ if ($gwUp) {
 }
 
 Write-Host "`n=== 3. Running Telegram Orchestrator Bridge (Foreground Logs) ===" -ForegroundColor Cyan
-$bridgeScript = Join-Path $PSScriptRoot "telegram_bridge.py"
+$repoRoot = Split-Path -Parent $PSScriptRoot
 $pythonExe = Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"
 if (-not (Test-Path $pythonExe)) {
     $pythonExe = "python"
 }
 
 $existing = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -like "*telegram_bridge.py*" }
+    Where-Object { $_.CommandLine -like "*telegram_bridge*" }
 foreach ($proc in @($existing)) {
     if ($proc) {
         Write-Host "Stopping background bridge (pid $($proc.ProcessId)) to attach foreground logs..." -ForegroundColor Yellow
@@ -68,4 +68,9 @@ foreach ($proc in @($existing)) {
 }
 
 Write-Host "Press Ctrl+C to stop the Telegram bridge.`n" -ForegroundColor DarkGray
-& $pythonExe -u "$bridgeScript"
+Push-Location $repoRoot
+try {
+    & $pythonExe -u -m harness.telegram_bridge
+} finally {
+    Pop-Location
+}

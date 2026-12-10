@@ -13,4 +13,4 @@ What the harness needs from you before this can be implemented:
    Optional write scopes (each action would ask you in Telegram first): `gmail.send` or `gmail.compose`, `calendar.events`, `drive.file`.
 6. **One-time login** on this PC (a browser window opens); the refresh token is stored in `.harness/google_token.json`.
 
-Design once those exist: a small `google_tools.py` using the REST APIs over stdlib `urllib` (no extra dependencies) exposing `gmail_search/gmail_read`, `calendar_list`, `drive_search/drive_read` to the local model, and the same functions behind a local MCP-style helper for Claude Code and Gemini. Any send/create/delete action goes through the Telegram Allow/Deny approval.
+Design once those exist: a small `harness/google_tools.py` using the REST APIs over stdlib `urllib` (no extra dependencies) exposing `gmail_search/gmail_read`, `calendar_list`, `drive_search/drive_read` to the local model, and the same functions behind a local MCP-style helper for Claude Code and Gemini. Any send/create/delete action goes through the Telegram Allow/Deny approval.

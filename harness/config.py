@@ -3,7 +3,8 @@
 import os
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent
+# Repo root (parent of the harness/ package): .env, agents.json, harness.db and .harness/ live there.
+BASE_DIR = Path(__file__).resolve().parent.parent
 
 
 def load_dotenv(env_path: Path) -> None:

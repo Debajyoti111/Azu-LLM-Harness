@@ -60,7 +60,7 @@ python -m pip install --upgrade google-antigravity
 Write-Host "`n=== 5. Installing OpenClaw Skill ===" -ForegroundColor Cyan
 $SkillDest = Join-Path $env:USERPROFILE ".openclaw\workspace\skills\llm-orchestrator"
 New-Item -ItemType Directory -Path $SkillDest -Force | Out-Null
-Copy-Item -Path (Join-Path $PSScriptRoot "openclaw\skills\llm-orchestrator\SKILL.md") -Destination (Join-Path $SkillDest "SKILL.md") -Force
+Copy-Item -Path (Join-Path (Split-Path -Parent $PSScriptRoot) "integrations\openclaw\skills\llm-orchestrator\SKILL.md") -Destination (Join-Path $SkillDest "SKILL.md") -Force
 Write-Host "Installed OpenClaw skill to $SkillDest"
 
 Write-Host "`n=== 6. Configuring Ollama Model & OpenClaw Default ===" -ForegroundColor Cyan
@@ -85,4 +85,4 @@ Write-Host "`n=== Setup Complete ===" -ForegroundColor Green
 Write-Host "Next steps:"
 Write-Host "  1. Copy .env.example to .env and add your keys (GEMINI_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)"
 Write-Host "  2. Authenticate Claude Code: claude"
-Write-Host "  3. Start servers anytime: .\start-orchestrator.ps1"
+Write-Host "  3. Start servers anytime: .\scripts\start-orchestrator.ps1"

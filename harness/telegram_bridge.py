@@ -18,13 +18,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import config
-import db
-import approvals
-import engine
-import router
-import workers
-from telegram_api import LiveMessage, TelegramClient, TelegramError
+from harness import config, db, approvals, engine, router, workers
+from harness.telegram_api import LiveMessage, TelegramClient, TelegramError
 
 STATE_DIR = config.BASE_DIR / ".harness"
 OFFSET_FILE = STATE_DIR / "telegram_offset"

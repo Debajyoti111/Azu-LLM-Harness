@@ -10,10 +10,18 @@ import argparse
 import asyncio
 import json
 import sys
-
 import os
+from pathlib import Path
 
-from critical_notify import MAX_REVIEWABLE_CHARS, ask_user, is_critical_action, outside_allowed_root
+# Launched by path (Claude Code hook, worker spawn) from any cwd: make `harness` importable
+# and drop harness/ itself from sys.path so its modules are only reachable as a package.
+if __package__ in (None, ""):
+    _ROOT = str(Path(__file__).resolve().parent.parent)
+    _HERE = str(Path(__file__).resolve().parent)
+    sys.path[:] = [p for p in sys.path if p and str(Path(p).resolve()) != _HERE]
+    sys.path.insert(0, _ROOT)
+
+from harness.critical_notify import MAX_REVIEWABLE_CHARS, ask_user, is_critical_action, outside_allowed_root
 
 
 def emit(kind: str, text: str) -> None:

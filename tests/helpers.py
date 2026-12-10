@@ -20,7 +20,7 @@ os.environ["AGENTS_FILE"] = str(_TMP / "agents.json")
 for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "ALERT_WEBHOOK_URL", "ALERT_EMAIL_TO", "SMTP_HOST"):
     os.environ[key] = ""
 
-import config  # noqa: E402  (must import after env is set)
+from harness import config  # noqa: E402  (must import after env is set)
 
 config.ALLOWED_ROOT = WORKSPACE.resolve()
 config.SCRATCH_ROOT = (WORKSPACE / "_harness_tmp").resolve()

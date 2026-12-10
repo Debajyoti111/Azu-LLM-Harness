@@ -1,5 +1,7 @@
 # Harness audit (December 2026)
 
+Paths below are as of the audit; the modules now live in `harness/` and the scripts in `scripts/`.
+
 Scope: `telegram_bridge.py`, `orchestrator.py`, `db.py`, `local_tools.py`, `critical_notify.py`, the start/stop scripts and the OpenClaw/Claude config, as of commit `07a035d` ("feat(telegram): add thread management commands over SQLite").
 
 Severity: **High** means it breaks the goal (one realtime chat for every agent) or exposes the machine. **Medium** means wrong behaviour in normal use. **Low** is polish.

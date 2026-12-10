@@ -8,10 +8,19 @@ import sys
 import threading
 from pathlib import Path
 
-from google.antigravity import types
-from google.antigravity.hooks import pre_tool_call_decide
+import unittest
 
-from critical_notify import is_critical_action, send_alert
+from tests.helpers import ROOT
+
+try:
+    from google.antigravity import types
+    from google.antigravity.hooks import pre_tool_call_decide
+except ImportError:  # SDK not installed: the Antigravity half cannot run
+    types = None
+
+from harness.critical_notify import is_critical_action, send_alert
+
+HOOK_SCRIPT = str(ROOT / "harness" / "critical_notify.py")
 
 RECEIVED: list[dict] = []
 
@@ -29,6 +38,7 @@ class _ReceiverHandler(http.server.BaseHTTPRequestHandler):
 
 
 def main() -> int:
+    RECEIVED.clear()
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ReceiverHandler)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -42,11 +52,11 @@ def main() -> int:
         # 1. Claude Code PermissionRequest: safe action must stay silent
         safe_payload = json.dumps({"tool_name": "Read", "tool_input": {"file_path": "README.md"}})
         subprocess.run(
-            [sys.executable, "critical_notify.py", "--claude-hook"],
+            [sys.executable, HOOK_SCRIPT, "--claude-hook"],
             input=safe_payload,
             text=True,
             env=env,
-            cwd=str(Path(__file__).resolve().parent),
+            cwd=str(Path(__file__).resolve().parent),  # not the repo root: the script must bootstrap itself
             check=True,
         )
         assert len(RECEIVED) == 0, f"Expected 0 alerts for safe Claude call, got {RECEIVED}"
@@ -54,11 +64,11 @@ def main() -> int:
         # 2. Claude Code PermissionRequest: critical action must alert
         crit_payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "git push --force origin main"}})
         subprocess.run(
-            [sys.executable, "critical_notify.py", "--claude-hook"],
+            [sys.executable, HOOK_SCRIPT, "--claude-hook"],
             input=crit_payload,
             text=True,
             env=env,
-            cwd=str(Path(__file__).resolve().parent),
+            cwd=str(Path(__file__).resolve().parent),  # not the repo root: the script must bootstrap itself
             check=True,
         )
         assert len(RECEIVED) == 1, f"Expected 1 alert for critical Claude call, got {RECEIVED}"
@@ -82,6 +92,16 @@ def main() -> int:
         return 0
     finally:
         server.shutdown()
+
+
+@unittest.skipIf(types is None, "google-antigravity is not installed")
+class HookAlertScriptTest(unittest.TestCase):
+    def test_permission_hook_and_decide_hook(self):
+        old = os.environ.get("ALERT_WEBHOOK_URL")
+        try:
+            self.assertEqual(main(), 0)
+        finally:
+            os.environ["ALERT_WEBHOOK_URL"] = old or ""
 
 
 if __name__ == "__main__":

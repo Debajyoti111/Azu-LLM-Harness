@@ -12,6 +12,14 @@ import urllib.request
 from email.message import EmailMessage
 from pathlib import Path
 
+# Launched by path (Claude Code hook, worker spawn) from any cwd: make `harness` importable
+# and drop harness/ itself from sys.path so its modules are only reachable as a package.
+if __package__ in (None, ""):
+    _ROOT = str(Path(__file__).resolve().parent.parent)
+    _HERE = str(Path(__file__).resolve().parent)
+    sys.path[:] = [p for p in sys.path if p and str(Path(p).resolve()) != _HERE]
+    sys.path.insert(0, _ROOT)
+
 CRITICAL_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # rm with recursive + force in any order/form: -rf, -fr, -r -f, -Rf, --recursive --force
     (re.compile(r"\brm\b(?=[^\n;|&]*\s(?:-[a-z]*[rR][a-z]*|--recursive)\b)(?=[^\n;|&]*\s(?:-[a-z]*f[a-z]*|--force)\b)", re.I),
@@ -263,7 +271,7 @@ def describe_input(tool_name: str, tool_input: object) -> str:
 
 def ask_user(title: str, detail: str, cwd: str = "") -> bool | None:
     """Ask for approval through the Telegram bridge. Falls back to an alert plus deny (None)."""
-    from approvals import request_approval
+    from harness.approvals import request_approval
 
     if len(detail) > MAX_REVIEWABLE_CHARS:  # never show a prompt that hides part of the action
         send_alert(f"Blocked: {title}", f"{detail[:400]}…\n(Too long to review in Telegram, so it was denied.)")

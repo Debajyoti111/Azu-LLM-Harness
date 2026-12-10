@@ -6,11 +6,11 @@ $ErrorActionPreference = "Continue"
 
 Write-Host "=== 1. Stopping Telegram Orchestrator Bridge ===" -ForegroundColor Cyan
 $bridges = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -like "*telegram_bridge.py*" }
+    Where-Object { $_.CommandLine -like "*telegram_bridge*" }
 if ($bridges) {
     foreach ($b in $bridges) {
         Stop-Process -Id $b.ProcessId -Force -ErrorAction SilentlyContinue
-        Write-Host "Stopped telegram_bridge.py (pid $($b.ProcessId))"
+        Write-Host "Stopped Telegram bridge (pid $($b.ProcessId))"
     }
 } else {
     Write-Host "Telegram bridge is not running."

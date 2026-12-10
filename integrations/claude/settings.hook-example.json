@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"E:\\Personal_Projects\\LLM Orchestrator\\critical_notify.py\" --pretooluse"
+            "command": "python \"E:\\Personal_Projects\\LLM Orchestrator\\harness\\critical_notify.py\" --pretooluse"
           }
         ]
       }

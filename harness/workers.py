@@ -19,8 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from shutil import which
 
-import approvals
-import config
+from harness import approvals, config
 
 STREAM_LINE_LIMIT = 32 * 1024 * 1024  # stream-json lines can carry large tool results
 IS_WINDOWS = os.name == "nt"
@@ -176,7 +175,7 @@ HOOK_SETTINGS_PATH = config.BASE_DIR / ".harness" / "claude-hook-settings.json"
 
 def ensure_hook_settings() -> Path:
     """Write the Claude Code settings file that installs our blocking PreToolUse guard."""
-    script = config.BASE_DIR / "critical_notify.py"
+    script = config.BASE_DIR / "harness" / "critical_notify.py"
     command = f'"{sys.executable}" "{script}" --pretooluse'
     settings = {
         "hooks": {
@@ -324,7 +323,7 @@ async def stream_antigravity(
     prompt: str, cwd: Path, model: str, timeout_s: int | None = None
 ) -> AsyncIterator[Event]:
     timeout_s = timeout_s or config.JOB_TIMEOUT_S
-    cmd = [sys.executable, "-u", str(config.BASE_DIR / "antigravity_worker.py"), "--model", model]
+    cmd = [sys.executable, "-u", str(config.BASE_DIR / "harness" / "antigravity_worker.py"), "--model", model]
     chunks: list[str] = []
     exit_info: dict = {}
     async for line in process_lines(cmd, cwd, prompt, timeout_s):
@@ -460,7 +459,7 @@ async def _thread_stream(func: Callable[[Callable[[Event], None]], str]) -> Asyn
 
 
 async def stream_local(prompt: str, cwd: Path) -> AsyncIterator[Event]:
-    from local_tools import select_local_tools, run_local_tool_loop
+    from harness.local_tools import select_local_tools, run_local_tool_loop
 
     tools = select_local_tools(prompt)
     stop = threading.Event()  # set when the job is cancelled, so the worker thread stops between tool calls
