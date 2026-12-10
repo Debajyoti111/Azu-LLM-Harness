@@ -202,6 +202,18 @@ async def run_antigravity(task: str, project_dir: Path, model_name: str) -> str:
         os.chdir(prev_cwd)
 
 
+ALLOWED_UNATTENDED_ROOT = Path(os.environ.get("ALLOWED_UNATTENDED_ROOT", r"E:\Personal_Projects")).resolve()
+
+
+def is_within_allowed_root(project_dir: Path) -> bool:
+    """Return True when project_dir is inside ALLOWED_UNATTENDED_ROOT (unlimited access)."""
+    try:
+        project_dir.resolve().relative_to(ALLOWED_UNATTENDED_ROOT)
+        return True
+    except ValueError:
+        return False
+
+
 def is_claude_limit_error(err: Exception) -> bool:
     """Return True when a Claude error indicates a rate/usage limit."""
     msg = str(err).lower()
@@ -248,13 +260,28 @@ def main() -> int:
     print(f"[Router -> tier={tier}, provider={provider}] {reason}", file=sys.stderr)
 
     if provider == "local":
-        print(run_local(args.task, args.model))
-        return 0
+        try:
+            reply = run_local(args.task, args.model)
+            if "unable to access" in reply.lower() or "cannot access" in reply.lower():
+                raise RuntimeError("Local model lacks workspace/tool access")
+            print(reply)
+            return 0
+        except Exception as exc:
+            print(f"[Fallback -> claude ({claude_model})] Local model failed: {exc}", file=sys.stderr)
+            provider = "claude"
+
+    use_unattended = args.unattended and is_within_allowed_root(project_dir)
+    if args.unattended and not use_unattended:
+        send_alert(
+            "Orchestrator approval needed outside E:\\Personal_Projects",
+            f"Target: {project_dir}\nTask: {args.task[:300]}",
+        )
+        print(f"[Scope guard] {project_dir} is outside {ALLOWED_UNATTENDED_ROOT}; prompting instead of failing.", file=sys.stderr)
 
     if provider == "claude":
         try:
             print(f"[Claude model -> {claude_model}]", file=sys.stderr)
-            print(run_claude(args.task, project_dir, args.unattended, claude_model))
+            print(run_claude(args.task, project_dir, use_unattended, claude_model))
             return 0
         except RuntimeError as exc:
             if not is_claude_limit_error(exc):
