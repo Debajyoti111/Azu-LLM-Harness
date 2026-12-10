@@ -178,26 +178,25 @@ def execute_local_tool(name: str, args: dict, project_dir: Path, allowed_root: P
             query = str(args.get("query", "")).strip()
             if not query:
                 return "Error: empty search query."
-            search_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote_plus(query)}"
-            req = urllib.request.Request(search_url, headers={"User-Agent": "Mozilla/5.0"})
+            search_url = (
+                "https://api.duckduckgo.com/?q="
+                f"{urllib.parse.quote_plus(query)}&format=json&no_html=1&skip_disambig=1"
+            )
+            req = urllib.request.Request(search_url, headers={"User-Agent": "LLM-Orchestrator/1.0"})
             try:
                 import certifi
                 ssl_ctx = ssl.create_default_context(cafile=certifi.where())
             except ImportError:
                 ssl_ctx = ssl.create_default_context()
             with urllib.request.urlopen(req, timeout=15, context=ssl_ctx) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-            matches = re.findall(
-                r'<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>.*?(?:class="result__snippet"[^>]*>(.*?)</a>)?',
-                raw,
-                re.S,
-            )
-            if not matches:
-                return _strip_html(raw)[:MAX_TEXT_CHARS]
-            lines = []
-            for href, title, snippet in matches[:5]:
-                lines.append(f"- {_strip_html(title)} | {href}\n  {_strip_html(snippet)}")
-            return "\n".join(lines)[:MAX_TEXT_CHARS]
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            lines: list[str] = []
+            if data.get("AbstractText"):
+                lines.append(f"Summary ({data.get('AbstractURL', '')}): {data['AbstractText']}")
+            for topic in data.get("RelatedTopics", [])[:5]:
+                if isinstance(topic, dict) and topic.get("Text"):
+                    lines.append(f"- {topic['Text']} ({topic.get('FirstURL', '')})")
+            return "\n".join(lines)[:MAX_TEXT_CHARS] or "No instant results; use fetch_url on the official docs URL or escalate to Claude."
 
         return f"Error: unknown tool '{name}'"
     except Exception as exc:
