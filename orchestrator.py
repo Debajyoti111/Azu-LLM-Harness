@@ -81,7 +81,12 @@ def extract_prompt_override(task: str) -> dict[str, str]:
 
 def call_ollama_raw(model: str, messages: list[dict], json_mode: bool = False, tools: list[dict] | None = None) -> dict:
     """Send a chat request to the local Ollama server and return the message object."""
-    payload: dict = {"model": model, "messages": messages, "stream": False}
+    payload: dict = {
+        "model": model,
+        "messages": messages,
+        "stream": False,
+        "options": {"num_ctx": 32768, "temperature": 0.2},
+    }
     if json_mode:
         payload["format"] = "json"
     if tools:
@@ -157,13 +162,23 @@ def _extract_tool_calls(msg: dict) -> list[tuple[str, dict]]:
     return calls
 
 
+def _load_local_rules() -> str:
+    rules_path = Path(__file__).resolve().parent / "local_rules.md"
+    if rules_path.is_file():
+        return rules_path.read_text(encoding="utf-8").strip()
+    return ""
+
+
 def run_local(task: str, model: str, project_dir: Path) -> str:
     """Execute the task on Ollama with read/write file and web tools."""
+    rules = _load_local_rules()
+    system_prompt = (
+        f"You are a local assistant working in '{project_dir}'. "
+        "Available tools: list_dir, read_file, write_file, edit_file, fetch_url, web_search.\n\n"
+        f"{rules}"
+    ).strip()
     messages: list[dict] = [
-        {
-            "role": "system",
-            "content": f"You are a local assistant working in '{project_dir}'. Use tools (list_dir, read_file, write_file, edit_file, fetch_url) when inspecting files or URLs, then answer concisely in plain prose.",
-        },
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": task},
     ]
     for _ in range(6):

@@ -5,6 +5,7 @@ import json
 import re
 import ssl
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -77,6 +78,18 @@ TOOL_SCHEMAS: list[dict] = [
                 "type": "object",
                 "properties": {"url": {"type": "string", "description": "The http:// or https:// URL to fetch."}},
                 "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the web for documentation, CLI flags, or setup guides and return top result snippets and URLs.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string", "description": "Search query."}},
+                "required": ["query"],
             },
         },
     },
@@ -160,6 +173,31 @@ def execute_local_tool(name: str, args: dict, project_dir: Path, allowed_root: P
                 ctype = resp.headers.get("Content-Type", "")
                 cleaned = raw if "json" in ctype.lower() else _strip_html(raw)
                 return cleaned[:MAX_TEXT_CHARS]
+
+        if name == "web_search":
+            query = str(args.get("query", "")).strip()
+            if not query:
+                return "Error: empty search query."
+            search_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote_plus(query)}"
+            req = urllib.request.Request(search_url, headers={"User-Agent": "Mozilla/5.0"})
+            try:
+                import certifi
+                ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+            except ImportError:
+                ssl_ctx = ssl.create_default_context()
+            with urllib.request.urlopen(req, timeout=15, context=ssl_ctx) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+            matches = re.findall(
+                r'<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>.*?(?:class="result__snippet"[^>]*>(.*?)</a>)?',
+                raw,
+                re.S,
+            )
+            if not matches:
+                return _strip_html(raw)[:MAX_TEXT_CHARS]
+            lines = []
+            for href, title, snippet in matches[:5]:
+                lines.append(f"- {_strip_html(title)} | {href}\n  {_strip_html(snippet)}")
+            return "\n".join(lines)[:MAX_TEXT_CHARS]
 
         return f"Error: unknown tool '{name}'"
     except Exception as exc:
