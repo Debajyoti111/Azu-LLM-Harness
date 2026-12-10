@@ -90,7 +90,11 @@ MULTISTEP_PATTERN = re.compile(r"\b(?:and then|after that|afterwards|step[- ]by[
 
 def google_read_only(task: str) -> bool:
     """A simple Google read ("what's on my calendar tomorrow") the local model's Google tools can do."""
+    from harness import local_forms
+
     if not GOOGLE_PATTERN.search(task) or WRITE_PATTERN.search(task) or MULTISTEP_PATTERN.search(task):
+        return False
+    if local_forms.READ_CLAUDE_ONLY.search(task):  # summaries and long threads need a stronger model
         return False
     if NEEDS_ACTION_PATTERN.search(_READ_WORDS.sub("", GOOGLE_PATTERN.sub("", task))):
         return False
@@ -99,9 +103,62 @@ def google_read_only(task: str) -> bool:
     return google_auth.is_configured()
 
 
-def needs_action(task: str) -> bool:
+def local_capable(task: str, pending: dict | None = None) -> tuple[bool, str]:
+    """The explicit gate for Google requests: may the local model (Ollama) handle this one itself?
+
+    Local: a simple email send/draft (to/cc/bcc, subject, text), a calendar time block, a free/busy check and
+    plain calendar/mail/Drive reads, but only when Google is connected. Everything else (attachments, uploads,
+    folders, Drive writes, summaries and long threads, multi-step plans, event updates/invites/reschedules,
+    code, files, commands, web) goes to Claude. `pending` is the unfinished email from the previous turn
+    (local_forms.pending_state_for), which lets "send it" or "also cc x@y.com" stay local.
+    """
+    from harness import google_auth, local_forms
+
+    intent, why = local_forms.classify(task, pending)
+    if why:
+        return False, why
+    if intent:
+        if not google_auth.is_configured():
+            return False, "Google is not connected"
+        return True, f"form: {intent}"
+    if google_read_only(task):
+        return True, "simple Google read"
+    return False, "not a simple Google request"
+
+
+# Anything touching local files, code or commands is never a "web lookup", even if it says "latest" or "search".
+_NOT_WEB_LOOKUP = re.compile(
+    r"\b(?:file|files|folder|directory|dir|repo|repository|codebase|project|workspace|path|commit|git|run|execute|"
+    r"install|deploy|build|test|tests|script|code)\b|[a-z]:\\|https?://",
+    re.I,
+)
+
+
+def local_web_lookup(task: str) -> bool:
+    """A simple web question the local model answers via harness.web_search (search, read 2-3 pages, short answer).
+
+    Deep research, comparisons, code or file work, Google (mail/calendar/Drive) and anything that changes
+    something go to Claude instead. A failed or empty search hands over to Claude automatically.
+    """
+    from harness import web_search
+
+    if not web_search.is_web_question(task) or web_search.needs_deep_research(task):
+        return False
+    if _NOT_WEB_LOOKUP.search(task) or GOOGLE_PATTERN.search(task) or WRITE_PATTERN.search(task):
+        return False
+    return not MULTISTEP_PATTERN.search(task)
+
+
+def needs_action(task: str, pending: dict | None = None) -> bool:
     """True when the task needs tools/files/web/Google writes and so must not go to the local model."""
-    return bool(NEEDS_ACTION_PATTERN.search(task) or MULTISTEP_PATTERN.search(task)) and not google_read_only(task)
+    capable, why = local_capable(task, pending)
+    if why == "Google is not connected":
+        return True  # a Google write with no login: only Claude's own tooling can say so usefully
+    if not capable and local_web_lookup(task):
+        return False
+    return bool(NEEDS_ACTION_PATTERN.search(task) or MULTISTEP_PATTERN.search(task)) and not capable
+
+
 HEAVY_PATTERN = re.compile(r"\b(?:audit|architecture|architect|security review|threat model|design review|code review)\b", re.I)
 STANDARD_PATTERN = re.compile(
     r"\b(?:implement|fix|bug|refactor|add (?:a |an )?(?:feature|test|endpoint)|write (?:a |the )?(?:test|function|script|code)|"
@@ -156,15 +213,20 @@ def extract_prompt_override(task: str, extra_agents: list[str] | None = None) ->
     return {}
 
 
-def heuristic_route(task: str) -> tuple[str, str, str]:
+def heuristic_route(task: str, pending: dict | None = None) -> tuple[str, str, str]:
     """Classify without any model call. Returns (tier, provider, reason)."""
     if HEAVY_PATTERN.search(task):
         return "heavy", "claude", "heuristic: review/audit keywords"
     if STANDARD_PATTERN.search(task):
         return "standard", "claude", "heuristic: implementation keywords"
-    if google_read_only(task):
+    capable, why = local_capable(task, pending)
+    if capable:
+        if why.startswith("form"):
+            return "light", "local", f"heuristic: local form ({why.removeprefix('form: ')})"
         return "light", "local", "heuristic: simple Google read"
-    if needs_action(task):
+    if local_web_lookup(task):
+        return "light", "local", "heuristic: simple web lookup"
+    if needs_action(task, pending):
         return "light", "claude", "heuristic: needs files, commands, web, mail or calendar"
     if len(task) < 400:
         return "light", "local", "heuristic: short offline question"
@@ -214,6 +276,7 @@ def decide(
     use_llm: bool = True,
     extra_agents: list[str] | None = None,
     pinned: str | None = None,
+    pending: dict | None = None,
 ) -> Route:
     """Pick a route. Order: --force, "use X" in the prompt, project pin, heuristics, local LLM."""
     override = extract_prompt_override(task, extra_agents)
@@ -235,8 +298,8 @@ def decide(
         provider = override["provider"]
         reason = f"pinned to {override['_pinned']} for this project" if "_pinned" in override else "requested in prompt"
     else:
-        h_tier, h_provider, h_reason = heuristic_route(task)
-        confident = h_reason.startswith("heuristic: review") or h_reason.startswith("heuristic: implementation")
+        h_tier, h_provider, h_reason = heuristic_route(task, pending)
+        confident = h_reason.startswith(("heuristic: review", "heuristic: implementation", "heuristic: local form"))
         if confident or not use_llm:
             chosen_tier, provider, reason = h_tier, h_provider, h_reason
         else:
@@ -262,7 +325,7 @@ def decide(
         reason=reason,
         explicit=bool(force or "provider" in override),
     )
-    route.fallbacks = [] if force else fallback_chain(route, needs_tools=needs_action(task))
+    route.fallbacks = [] if force else fallback_chain(route, needs_tools=needs_action(task, pending))
     return route
 
 

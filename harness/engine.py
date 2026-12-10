@@ -15,7 +15,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from harness import config, db, router, workers
+from harness import config, db, local_forms, router, workers
 from harness.critical_notify import send_alert
 from harness.workers import Event, WorkerError
 
@@ -291,8 +291,9 @@ async def run_turn(
     started = time.monotonic()
     project = db.get_session(project["id"], db_path) or project  # pick up a fresh Claude session id
     registry = workers.load_agent_registry()
+    pending = await asyncio.to_thread(local_forms.pending_state_for, project["id"], db_path)
     route = await asyncio.to_thread(
-        router.decide, task, force, tier, claude_model, gemini_model, True, list(registry), project.get("pinned_model")
+        router.decide, task, force, tier, claude_model, gemini_model, True, list(registry), project.get("pinned_model"), pending
     )
     await _emit(emit, Event("status", f"Route: {route.label()} · {route.reason}", {"route": route.label(), "provider": route.provider}))
 

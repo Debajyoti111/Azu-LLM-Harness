@@ -17,6 +17,10 @@ See [docs/DESIGN.md](docs/DESIGN.md) for how it works and [docs/AUDIT.md](docs/A
 
 After a one-time Google login (`python -m harness.google_auth login`, see [docs/GOOGLE_SETUP.md](docs/GOOGLE_SETUP.md)) the local model, Claude Code and Gemini can search and read mail, calendar and Drive. They can also attach files and folders to mail, upload files and folders to Drive, block calendar time and check free/busy. Sending mail, uploading and creating or changing events or files always asks you in Telegram first (secret files can never be attached or uploaded); there is no delete tool. `/google` shows the status.
 
+The local model handles the simple cases itself: sending or drafting an email (to/cc/bcc, subject, text), blocking calendar time, free/busy checks and plain reads. It fills a small form, Python validates it (recipients must appear in your message, times are resolved in your time zone) and the usual Telegram approval still shows exactly what will happen. Attachments, uploads, folders, Drive writes, summaries, multi-step requests and event updates/invites go to Claude. Details in [docs/SETUP.md](docs/SETUP.md#8-optional-google-gmail-calendar-drive).
+
+Simple web questions are also answered locally: a short search (DuckDuckGo by default; SearXNG, Brave or Tavily optional), the top pages are read, and the answer comes with sources. Deep research and anything with code or files goes to Claude.
+
 ## Tests
 
 ```powershell
@@ -50,6 +54,7 @@ Runtime state stays at the repo root: `.env`, `agents.json`, `harness.db` and `.
 - `harness/google_tools.py` — Gmail/Calendar/Drive tools with built-in approvals, rate limit and untrusted-content markers.
 - `harness/google_mcp.py` — stdio MCP server exposing those tools to Claude Code and Gemini.
 - `harness/local_tools.py` — the local model's tools (files, shell, web) and tool loop.
+- `harness/local_forms.py` — the local model's form-filling path for simple email, calendar-block and free/busy requests (the routing gate is `router.local_capable`).
 - `harness/orchestrator.py` — command-line entry point; `orchestrator.py` at the root forwards to it.
 - `scripts/install.ps1` — Installs Claude Code, OpenClaw, Antigravity Python SDK, and pulls the local router model (`qwen2.5-coder:7b`).
 

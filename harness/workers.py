@@ -505,39 +505,68 @@ _RAW_START = ("{", "[", "```", "<tool_call")
 
 
 async def stream_local(prompt: str, cwd: Path) -> AsyncIterator[Event]:
+    from harness import local_forms
     from harness.local_tools import check_local_answer, run_local_tool_loop, select_local_tools
 
     # The prompt already carries the project's recent turns (db.format_prompt_with_context), so follow-ups
     # resolve against them. Tools are chosen from the current request only, not from words in old history.
-    tools = select_local_tools(current_request(prompt))
+    task = current_request(prompt)
     stop = threading.Event()  # set when the job is cancelled, so the worker thread stops between tool calls
 
-    if tools:
+    # Simple mail sends/drafts, calendar blocks and free/busy are done by filling a small JSON form (the model only
+    # extracts fields; Python validates and calls the Google tool, which asks for approval). Needs Google connected.
+    intent = None
+    if google_auth.is_configured():
+        intent, _why = local_forms.classify(task, local_forms.parse_pending(local_forms.history_entries(prompt)))
+    from harness import router
+
+    web = not intent and router.local_web_lookup(task)
+    tools = [] if intent or web else select_local_tools(task)
+
+    def plain_chat(emit: Callable[[Event], None]) -> str:
+        messages = [{"role": "system", "content": LOCAL_SYSTEM_PROMPT}, {"role": "user", "content": prompt}]
+        seen: list[str] = []
+
+        def on_token(tok: str) -> None:
+            seen.append(tok)
+            # Never live-stream what looks like a raw tool-call blob; it is rejected at the end.
+            if not "".join(seen).lstrip().startswith(_RAW_START):
+                emit(Event("text", tok))
+
+        return _ollama_stream_blocking(messages, on_token)
+
+    if intent:
+        def work(emit: Callable[[Event], None]) -> str:
+            return local_forms.run_form(prompt, task, intent, lambda name: emit(Event("tool", f"local tool: {name}")), stop=stop)
+    elif web:
+        def work(emit: Callable[[Event], None]) -> str:
+            from harness import web_search
+
+            # Form-style: the model only writes the query and then answers from the fetched pages (read-only tools).
+            emit(Event("tool", "local tool: web_search"))
+            try:
+                return web_search.answer_web_question(prompt)
+            except web_search.NotASearch:
+                return plain_chat(emit)
+            except web_search.SearchHandOver as exc:
+                raise WorkerError(f"web search did not give an answer ({exc})") from exc
+    elif tools:
         def work(emit: Callable[[Event], None]) -> str:
             return run_local_tool_loop(prompt, cwd, tools, lambda name: emit(Event("tool", f"local tool: {name}")), stop=stop)
     else:
-        def work(emit: Callable[[Event], None]) -> str:
-            messages = [{"role": "system", "content": LOCAL_SYSTEM_PROMPT}, {"role": "user", "content": prompt}]
-            seen: list[str] = []
-
-            def on_token(tok: str) -> None:
-                seen.append(tok)
-                # Never live-stream what looks like a raw tool-call blob; it is rejected at the end.
-                if not "".join(seen).lstrip().startswith(_RAW_START):
-                    emit(Event("text", tok))
-
-            return _ollama_stream_blocking(messages, on_token)
+        work = plain_chat
 
     try:
         async for event in _thread_stream(work):
             if event.kind == "final":
-                reply = _clean_local_output(event.text)
-                if not reply or any(m in reply.lower() for m in LOCAL_GIVE_UP_MARKERS):
+                reply = event.text.strip() if intent else _clean_local_output(event.text)
+                if not reply or (not intent and any(m in reply.lower() for m in LOCAL_GIVE_UP_MARKERS)):
                     raise WorkerError("Local model lacks the data for this request")
-                try:
-                    check_local_answer(reply)
-                except RuntimeError as exc:
-                    raise WorkerError(f"Local model failed: {exc}") from exc
+                if not intent:  # form replies are Python-written (questions, refusals, results), never model text
+                    try:
+                        check_local_answer(reply)
+                    except RuntimeError as exc:
+                        raise WorkerError(f"Local model failed: {exc}") from exc
                 yield Event("final", reply)
             else:
                 yield event

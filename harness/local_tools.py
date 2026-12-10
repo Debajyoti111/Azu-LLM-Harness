@@ -369,11 +369,12 @@ def extract_tool_calls(msg: dict) -> list[tuple[str, dict]]:
     return calls
 
 
-def _ollama_chat(messages: list[dict], tools: list[dict] | None = None, timeout: int = 180) -> dict:
+def _ollama_chat(messages: list[dict], tools: list[dict] | None = None, timeout: int = 180,
+                 fmt: str | None = None, num_predict: int | None = None) -> dict:
     from harness import config
 
     # Tool calls (write_file content) need room; plain answers are capped hard to stay short.
-    limit = config.LOCAL_MAX_TOKENS * (4 if tools else 1)
+    limit = num_predict or config.LOCAL_MAX_TOKENS * (4 if tools else 1)
 
     payload: dict = {
         "model": config.LOCAL_MODEL,
@@ -384,6 +385,8 @@ def _ollama_chat(messages: list[dict], tools: list[dict] | None = None, timeout:
     }
     if tools:
         payload["tools"] = tools
+    if fmt:
+        payload["format"] = fmt
     req = urllib.request.Request(
         config.OLLAMA_URL,
         data=json.dumps(payload).encode("utf-8"),

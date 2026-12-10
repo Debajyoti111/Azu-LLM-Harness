@@ -381,6 +381,77 @@ class GmailTests(GoogleTestBase):
         ask.assert_not_called()
         self.assertEqual(self.fake.sent("POST", "/messages/send"), [])
 
+    def _sent_mime(self, suffix="/messages/send", draft=False):
+        req = self.fake.sent("POST", suffix)[0]
+        raw = json.loads(req["raw"])
+        raw = raw["message"]["raw"] if draft else raw["raw"]
+        return email.message_from_bytes(base64.urlsafe_b64decode(raw + "=="), policy=email.policy.default)
+
+    def test_send_cc_bcc_headers_and_prompt(self):
+        ask = self.approve(True)
+        out = google_tools.gmail_send("a@example.com", "Hi", "Body", cc="c@example.com, d@example.com", bcc=["e@example.com"])
+        mime = self._sent_mime()
+        self.assertEqual(mime["To"], "a@example.com")
+        self.assertEqual(mime["Cc"], "c@example.com, d@example.com")
+        self.assertEqual(mime["Bcc"], "e@example.com")  # Gmail delivers to Bcc then strips the header from recipients' copies
+        detail = ask.call_args[0][1]
+        self.assertIn("To: a@example.com\nCc: c@example.com, d@example.com\nBcc (hidden from other recipients): e@example.com", detail)
+        self.assertIn("e@example.com", out)
+
+    def test_send_without_cc_bcc_has_no_such_lines(self):
+        ask = self.approve(True)
+        google_tools.gmail_send("a@example.com", "Hi", "Body")
+        detail = ask.call_args[0][1]
+        self.assertNotIn("Cc:", detail)
+        self.assertNotIn("Bcc", detail)
+        mime = self._sent_mime()
+        self.assertIsNone(mime["Cc"])
+        self.assertIsNone(mime["Bcc"])
+
+    def test_draft_has_cc_bcc(self):
+        self.approve(False)
+        google_tools.gmail_draft("a@example.com", "Hi", "Body", cc="c@example.com", bcc="e@example.com")
+        mime = self._sent_mime("/drafts", draft=True)
+        self.assertEqual((mime["Cc"], mime["Bcc"]), ("c@example.com", "e@example.com"))
+
+    def test_recipients_deduped_case_insensitively_in_most_visible_field(self):
+        self.approve(True)
+        google_tools.gmail_send("A@Example.com", "s", "b", cc="a@example.com, C@example.com", bcc="c@EXAMPLE.com, a@example.com, z@example.com")
+        mime = self._sent_mime()
+        self.assertEqual((mime["To"], mime["Cc"], mime["Bcc"]), ("A@Example.com", "C@example.com", "z@example.com"))
+
+    def test_bcc_only_duplicate_of_to_drops_header(self):
+        self.approve(True)
+        google_tools.gmail_send("a@example.com", "s", "b", bcc="A@example.com")
+        self.assertIsNone(self._sent_mime()["Bcc"])
+
+    def test_invalid_cc_bcc_rejected_before_asking(self):
+        ask = self.approve(True)
+        for kw in ({"cc": "not-an-email"}, {"bcc": "x@example.com,\nBcc: evil@example.com"}, {"cc": ["ok@example.com", "a b@example.com"]}):
+            with self.assertRaises(GoogleError):
+                google_tools.gmail_send("a@example.com", "s", "b", **kw)
+        ask.assert_not_called()
+
+    def test_recipient_cap_counts_all_fields(self):
+        ask = self.approve(True)
+        with mock.patch.dict(os.environ, {"GOOGLE_MAX_RECIPIENTS": "3"}):
+            with self.assertRaises(GoogleError) as cm:
+                google_tools.gmail_send("a@example.com", "s", "b", cc="b@example.com", bcc="c@example.com, d@example.com")
+            self.assertIn("GOOGLE_MAX_RECIPIENTS", str(cm.exception))
+            google_tools.gmail_send("a@example.com", "s", "b", cc="b@example.com", bcc="c@example.com, a@example.com")  # exactly 3 after dedupe
+        self.assertEqual(ask.call_count, 1)
+        with self.assertRaises(GoogleError):  # default 20
+            google_tools.gmail_send(",".join(f"u{i}@example.com" for i in range(15)), "s", "b", cc=",".join(f"v{i}@example.com" for i in range(6)))
+
+    def test_cc_bcc_in_tool_schemas(self):
+        for name in ("gmail_send", "gmail_draft"):
+            props = google_tools._BY_NAME[name]["parameters"]["properties"]
+            self.assertIn("Optional Cc recipients", props["cc"]["description"])
+            self.assertIn("Optional Bcc recipients (hidden from other recipients)", props["bcc"]["description"])
+            self.assertIn("Bcc", google_tools._BY_NAME[name]["description"])
+        out = google_tools.call_tool("gmail_draft", {"to": "a@example.com", "subject": "s", "body": "b", "cc": ["c@example.com"]})
+        self.assertIn("Draft created", out)
+
     def test_send_draft_shows_fetched_draft(self):
         ask = self.approve(True)
         out = google_tools.gmail_send_draft("d1")

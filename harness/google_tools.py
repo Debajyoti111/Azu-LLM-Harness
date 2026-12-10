@@ -161,9 +161,31 @@ def _emails(value: object, what: str, required: bool = True) -> list[str]:
         out.append(addr)
     if required and not out:
         raise GoogleError(f"{what} needs at least one email address.")
-    if len(out) > 20:
-        raise GoogleError(f"Too many addresses in {what} (max 20).")
+    if len(out) > max_recipients():
+        raise GoogleError(f"Too many addresses in {what} (max {max_recipients()}, GOOGLE_MAX_RECIPIENTS).")
     return out
+
+
+def max_recipients() -> int:
+    return _env_int("GOOGLE_MAX_RECIPIENTS", 20)
+
+
+def _recipients(to: object, cc: object = None, bcc: object = None) -> tuple[list[str], list[str], list[str]]:
+    """Validate and dedupe To/Cc/Bcc case-insensitively; an address stays in its most visible field."""
+    to_l = _emails(to, "to")
+    seen = {a.lower() for a in to_l}
+    out: list[list[str]] = []
+    for value, what in ((cc, "cc"), (bcc, "bcc")):
+        kept = []
+        for addr in _emails(value, what, required=False) if value else []:
+            if addr.lower() not in seen:
+                seen.add(addr.lower())
+                kept.append(addr)
+        out.append(kept)
+    total = len(to_l) + len(out[0]) + len(out[1])
+    if total > max_recipients():
+        raise GoogleError(f"Too many recipients ({total}; max {max_recipients()}, GOOGLE_MAX_RECIPIENTS).")
+    return to_l, out[0], out[1]
 
 
 def _max(value: object, default: int) -> int:
@@ -372,6 +394,24 @@ def _collect(raw: object) -> tuple[_Collected, bool]:
     return col, outside
 
 
+def read_local_text(path: object, what: str = "file", max_chars: int = MAX_BODY_CHARS * 4) -> str:
+    """Read a local text file for use as message text. Same vetting as attachments: secret files are refused
+    and a file outside the projects root needs approval. Used by the CLI's --body-file."""
+    col, outside = _collect(path)
+    if col.is_dir:
+        raise GoogleError(f"The {what} must be a file, not a folder.")
+    if col.total > max_chars * 4:
+        raise GoogleError(f"Refused: the {what} is too large to use as message text.")
+    if outside:
+        require_approval(f"Read a file from outside the projects root ({what})", "\n".join(_outside_lines([col.root]) + [f"Used as: {what}"]))
+    text = col.root.read_bytes().decode("utf-8", errors="replace")
+    if "\x00" in text:
+        raise GoogleError(f"Refused: the {what} looks like binary data.")
+    if len(text) > max_chars:
+        raise GoogleError(f"Refused: the {what} is {len(text)} characters (max {max_chars}).")
+    return text
+
+
 def _outside_lines(paths: list[Path]) -> list[str]:
     return [f"Outside the projects root: {p}" for p in paths]
 
@@ -515,10 +555,16 @@ def gmail_read(id: str) -> str:  # noqa: A002
     return wrap_untrusted("Gmail", f"{head}\n\n{_cap(text) or '(no text body)'}")
 
 
-def build_message(to: object, subject: object, body: object, html_body: object = "", attached: list[dict] | None = None) -> EmailMessage:
-    recipients = _emails(to, "to")
+def build_message(to: object, subject: object, body: object, html_body: object = "", attached: list[dict] | None = None,
+                  cc: object = None, bcc: object = None) -> EmailMessage:
+    to_l, cc_l, bcc_l = _recipients(to, cc, bcc)
     msg = EmailMessage()
-    msg["To"] = ", ".join(recipients)
+    msg["To"] = ", ".join(to_l)
+    if cc_l:
+        msg["Cc"] = ", ".join(cc_l)
+    if bcc_l:
+        # Gmail reads Bcc from the raw message to deliver, then strips it from the copies recipients get.
+        msg["Bcc"] = ", ".join(bcc_l)
     msg["Subject"] = _single_line(subject, "subject", 200)
     msg.set_content(str(body or ""))
     if html_body:
@@ -534,8 +580,17 @@ def _raw(msg: EmailMessage) -> str:
     return base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
 
 
-def _mail_detail(to: str, subject: str, body: str) -> str:
-    return f"To: {to}\nSubject: {subject}\n\n{body}"
+def _recipient_lines(to: str, cc: str = "", bcc: str = "") -> list[str]:
+    lines = [f"To: {to}"]
+    if cc:
+        lines.append(f"Cc: {cc}")
+    if bcc:
+        lines.append(f"Bcc (hidden from other recipients): {bcc}")
+    return lines
+
+
+def _mail_detail(to: str, subject: str, body: str, cc: str = "", bcc: str = "") -> str:
+    return "\n".join(_recipient_lines(to, cc, bcc) + [f"Subject: {subject}"]) + f"\n\n{body}"
 
 
 def _safe_name(name: str) -> str:
@@ -614,7 +669,7 @@ def _attachment_lines(items: list[dict], summary: bool) -> list[str]:
 def _compose_detail(msg: EmailMessage, body: str, html_body: str, items: list[dict], outside: list[Path]) -> str:
     """The approval text. Never hides that attachments exist; summarises the list before refusing."""
     def build(summary: bool) -> str:
-        head = _outside_lines(outside) + [f"To: {msg['To']}", f"Subject: {msg['Subject']}"]
+        head = _outside_lines(outside) + _recipient_lines(msg["To"], msg["Cc"] or "", msg["Bcc"] or "") + [f"Subject: {msg['Subject']}"]
         if items:
             head += _attachment_lines(items, summary)
         text = "\n".join(head) + f"\n\n{body}"
@@ -646,10 +701,11 @@ def _upload_message(kind: str, msg: EmailMessage) -> dict:
     return _json("POST", url, params={"uploadType": "media"}, raw=raw_bytes, content_type="message/rfc822", timeout=UPLOAD_TIMEOUT_S)
 
 
-def gmail_draft(to: str, subject: str, body: str, attachments: object = None, drive_attachments: object = None, html_body: str = "") -> str:
+def gmail_draft(to: str, subject: str, body: str, cc: object = None, bcc: object = None, attachments: object = None,
+                drive_attachments: object = None, html_body: str = "") -> str:
     with tempfile.TemporaryDirectory(prefix="harness-mail-") as tmp:
         items, outside = _prepare_attachments(attachments, drive_attachments, Path(tmp))
-        msg = build_message(to, subject, body, html_body, items)
+        msg = build_message(to, subject, body, html_body, items, cc, bcc)
         if outside:  # a draft is normally harmless, but attaching a file from outside the projects root needs a tap
             require_approval("Create email draft with files from outside the projects root",
                              _compose_detail(msg, str(body or ""), str(html_body or ""), items, outside))
@@ -658,18 +714,20 @@ def gmail_draft(to: str, subject: str, body: str, attachments: object = None, dr
     return f"Draft created{extra} (id {out.get('id', '?')}). It was NOT sent; use gmail_send_draft to send it after approval."
 
 
-def gmail_send(to: str, subject: str, body: str, attachments: object = None, drive_attachments: object = None, html_body: str = "") -> str:
+def gmail_send(to: str, subject: str, body: str, cc: object = None, bcc: object = None, attachments: object = None,
+               drive_attachments: object = None, html_body: str = "") -> str:
     with tempfile.TemporaryDirectory(prefix="harness-mail-") as tmp:
         items, outside = _prepare_attachments(attachments, drive_attachments, Path(tmp))
-        msg = build_message(to, subject, body, html_body, items)
+        msg = build_message(to, subject, body, html_body, items, cc, bcc)
         if items or outside or html_body:
             detail = _compose_detail(msg, str(body or ""), str(html_body or ""), items, outside)
         else:
-            detail = _mail_detail(msg["To"], msg["Subject"], str(body or ""))
+            detail = _mail_detail(msg["To"], msg["Subject"], str(body or ""), msg["Cc"] or "", msg["Bcc"] or "")
         require_approval("Send email", detail)
         out = _upload_message("send", msg)
     extra = f" with {len(items)} attachment(s)" if items else ""
-    return f"Email sent to {msg['To']}{extra} (message id {out.get('id', '?')})."
+    also = "".join(f"; {label} {msg[key]}" for label, key in (("Cc", "Cc"), ("Bcc", "Bcc")) if msg[key])
+    return f"Email sent to {msg['To']}{also}{extra} (message id {out.get('id', '?')})."
 
 
 def gmail_send_draft(draft_id: str) -> str:
@@ -682,8 +740,8 @@ def gmail_send_draft(draft_id: str) -> str:
     files: list[str] = []
     _walk_parts(message.get("payload") or {}, plain, htmls, files)
     # The user must see everyone who gets it and everything that is not in the text shown.
-    detail = _mail_detail(h.get("to", "?"), h.get("subject", ""), text)
-    extra = [f"{label}: {h[key]}" for label, key in (("Cc", "cc"), ("Bcc", "bcc")) if h.get(key)]
+    detail = _mail_detail(h.get("to", "?"), h.get("subject", ""), text, h.get("cc", ""), h.get("bcc", ""))
+    extra = []
     if plain and htmls:
         extra.append("Note: the draft also has an HTML version, which recipients may see instead of the text above.")
     if files:
@@ -1138,6 +1196,8 @@ def _obj(props: dict, required: list[str]) -> dict:
 
 _S = {"type": "string"}
 _PATHS = {"type": "array", "items": _S, "description": "Local file and/or folder paths to attach (folders are zipped). Secret files are always refused."}
+_CC = {"type": "array", "items": _S, "description": "Optional Cc recipients (email addresses; a comma separated string also works)."}
+_BCC = {"type": "array", "items": _S, "description": "Optional Bcc recipients (hidden from other recipients)."}
 _DRIVE_IDS = {"type": "array", "items": _S, "description": "Drive file ids to attach (Docs/Sheets/Slides are exported as PDF)."}
 TOOLS: list[dict] = [
     {"name": "gmail_search", "write": False, "fn": gmail_search,
@@ -1147,13 +1207,13 @@ TOOLS: list[dict] = [
      "description": "Read one email by message id (plain text, size capped).",
      "parameters": _obj({"id": {**_S, "description": "Message id from gmail_search."}}, ["id"])},
     {"name": "gmail_draft", "write": False, "fn": gmail_draft,
-     "description": "Create a Gmail draft (not sent; no approval needed unless a file is outside the projects root). Can attach local files/folders and Drive files.",
-     "parameters": _obj({"to": {**_S, "description": "Recipient(s), comma separated."}, "subject": _S, "body": _S,
-                         "attachments": _PATHS, "drive_attachments": _DRIVE_IDS, "html_body": {**_S, "description": "Optional HTML version."}}, ["to", "subject", "body"])},
+     "description": "Create a Gmail draft with To, Cc and Bcc (not sent; no approval needed unless a file is outside the projects root). Can attach local files/folders and Drive files.",
+     "parameters": _obj({"to": {**_S, "description": "To recipient(s), comma separated."}, "subject": _S, "body": _S,
+                         "cc": _CC, "bcc": _BCC, "attachments": _PATHS, "drive_attachments": _DRIVE_IDS, "html_body": {**_S, "description": "Optional HTML version."}}, ["to", "subject", "body"])},
     {"name": "gmail_send", "write": True, "fn": gmail_send,
-     "description": "Send an email, optionally with attachments (max 18 MB total; folders are zipped). The user must approve the full message and attachment list in Telegram first.",
-     "parameters": _obj({"to": {**_S, "description": "Recipient(s), comma separated."}, "subject": _S, "body": _S,
-                         "attachments": _PATHS, "drive_attachments": _DRIVE_IDS, "html_body": {**_S, "description": "Optional HTML version."}}, ["to", "subject", "body"])},
+     "description": "Send an email to To, with optional Cc and Bcc ('email X, cc Y' = to X, cc Y), and optional attachments (max 18 MB total; folders are zipped). The user must approve the full message and attachment list in Telegram first.",
+     "parameters": _obj({"to": {**_S, "description": "To recipient(s), comma separated."}, "subject": _S, "body": _S,
+                         "cc": _CC, "bcc": _BCC, "attachments": _PATHS, "drive_attachments": _DRIVE_IDS, "html_body": {**_S, "description": "Optional HTML version."}}, ["to", "subject", "body"])},
     {"name": "gmail_send_draft", "write": True, "fn": gmail_send_draft,
      "description": "Send an existing draft. The user must approve it in Telegram first.",
      "parameters": _obj({"draft_id": {**_S, "description": "Draft id from gmail_draft."}}, ["draft_id"])},

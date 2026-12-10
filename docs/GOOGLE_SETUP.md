@@ -33,6 +33,25 @@ Agents can read your mail, calendar and Drive, and (after you tap Allow in Teleg
 - **Needs your tap (Allow/Deny in Telegram, full details shown):** `gmail_send`, `gmail_send_draft`, `calendar_create_event`, `calendar_block_time`, `calendar_update_event`, `drive_create_file`, `drive_upload_file`, `drive_upload_folder`, `drive_create_folder`. The approval is enforced inside `harness/google_tools.py`, so every agent path gets it. No bridge running, a deny, no answer, or details longer than the prompt can show (1400 characters) means the action is refused.
 - **Rate limit:** at most `GOOGLE_MAX_SENDS_PER_HOUR` approved write actions per hour (default 10), shared by all processes through `.harness/google_rate.json`. Over the limit the action is refused before asking you.
 
+### Cc and Bcc
+
+`gmail_send` and `gmail_draft` take `to`, `cc` and `bcc` (each a list of addresses or a comma separated string), so "email X, cc Y" maps directly. Every address is validated, duplicates are removed case-insensitively across the three fields (an address stays in its most visible field: To, then Cc, then Bcc), and the total is capped by `GOOGLE_MAX_RECIPIENTS` (default 20). Bcc goes in a `Bcc` header of the raw message, which Gmail uses for delivery and strips from the copies recipients receive. The approval prompt always shows `To:` and adds `Cc:` and `Bcc (hidden from other recipients):` lines when present; `gmail_send_draft` shows them too.
+
+### Command line
+
+`python -m harness.google_cli <command>` (also works as `python path\to\harness\google_cli.py` from any folder) runs the same tool functions, so approvals (Telegram bridge required for writes), the hourly rate limit and the secret/outside-root path checks are identical. It prints one JSON line, `{"ok": true, "result": "..."}` or `{"ok": false, "error": "..."}`; exit code 0 ok, 1 refused or failed, 2 usage error.
+
+```
+python -m harness.google_cli send --to a@x.com --cc b@x.com --bcc c@x.com --subject "Report" --body "Hi" --attach report.pdf --attach C:\proj\out
+python -m harness.google_cli draft --to a@x.com --subject "Notes" --body-file notes.txt
+python -m harness.google_cli block --start 2026-05-04T14:00 --end 2026-05-04T15:00 --title "Focus" --recurrence "RRULE:FREQ=WEEKLY;BYDAY=MO"
+python -m harness.google_cli block --start 2026-05-10 --end 2026-05-11 --all-day --title "Away"
+python -m harness.google_cli free-busy --from 2026-05-04 --to 2026-05-05
+python -m harness.google_cli calendar-list --from 2026-05-04 --max 5
+```
+
+`--body-file` is treated like an attachment: secret files are refused and a file outside the projects root needs your approval first.
+
 ### Email attachments
 
 `gmail_send` and `gmail_draft` take `attachments` (local file and/or folder paths; a folder is zipped to a temporary `.zip`), `drive_attachments` (Drive file ids) and an optional `html_body`. Google Docs, Sheets and Slides are exported as PDF; other Drive files are downloaded as they are (Google Forms, Drawings and similar are refused). Total attachment size is capped at 18 MB: above that the tool refuses and tells the agent to upload to Drive and send a link. Small messages use the JSON `raw` endpoint; larger ones use the Gmail media upload endpoint. The send prompt lists every attachment (name, size, source path or Drive id) with the recipients, subject and body. If that is too long for one prompt it shows "N attachments", the total size and the first five names; if it is still too long the call is refused. A draft with attachments needs no tap (it is not sent), unless one of the paths is outside the projects root.
