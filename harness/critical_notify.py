@@ -34,7 +34,8 @@ CRITICAL_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 SENSITIVE_PATH_PATTERN = re.compile(
-    r"(?:^|[\\/\s\"'])(?:\.env(?!\.example)(?:\.[\w-]+)?|id_rsa|id_ed25519|credentials\.json|secrets?\.\w+|\.npmrc|\.pypirc|harness\.db)"
+    r"(?:^|[\\/\s\"'])(?:\.env(?!\.example)(?:\.[\w-]+)?|id_rsa|id_ed25519|credentials[\w.-]*\.json|secrets?\.\w+|\.npmrc|\.pypirc|harness\.db(?:-wal|-shm)?"
+    r"|client_secret[\w.-]*\.json|google_(?:token|rate)\.json|\.git-credentials|\.netrc|\.ssh)"
     r"(?=$|[\"'\s,}\\/;|&>)])",
     re.I,
 )

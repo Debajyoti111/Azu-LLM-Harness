@@ -73,9 +73,35 @@ Any task involving files, folders, commands, web search, or URLs MUST use "claud
 NEEDS_ACTION_PATTERN = re.compile(
     r"(?:\b(?:file|files|folder|directory|dir|repo|repository|codebase|project|workspace|create|mkdir|delete|edit|"
     r"write|read|list|search|google|web|internet|current|latest|today|price|market|weather|news|fetch|url|website|"
-    r"run|execute|git|commit|test|tests|build|install|deploy)\b|https?://|[a-z]:\\)",
+    r"run|execute|git|commit|test|tests|build|install|deploy|"
+    r"mail|e-?mails?|gmail|inbox|calendar|schedule|meetings?|drive|attach(?:ed|ments?)?|upload|send)\b|https?://|[a-z]:\\)",
     re.I,
 )
+GOOGLE_PATTERN = re.compile(r"\b(?:mail|e-?mails?|gmail|inbox|calendar|meetings?|drive|schedule|events?)\b", re.I)
+# Anything that changes something: the 7B local model must never be handed these.
+WRITE_PATTERN = re.compile(
+    r"\b(?:send|reply|forward|attach\w*|upload|create|block|book|invite|edit|update|modify|delete|remove|move|rename|"
+    r"draft|write|add|cancel|reschedule|schedule (?:a|an|the)|set up|share|install|run|commit|fix|implement|refactor)\b",
+    re.I,
+)
+_READ_WORDS = re.compile(r"\b(?:search|list|read|today|current|latest)\b", re.I)
+MULTISTEP_PATTERN = re.compile(r"\b(?:and then|after that|afterwards|step[- ]by[- ]step)\b", re.I)
+
+
+def google_read_only(task: str) -> bool:
+    """A simple Google read ("what's on my calendar tomorrow") the local model's Google tools can do."""
+    if not GOOGLE_PATTERN.search(task) or WRITE_PATTERN.search(task) or MULTISTEP_PATTERN.search(task):
+        return False
+    if NEEDS_ACTION_PATTERN.search(_READ_WORDS.sub("", GOOGLE_PATTERN.sub("", task))):
+        return False
+    from harness import google_auth
+
+    return google_auth.is_configured()
+
+
+def needs_action(task: str) -> bool:
+    """True when the task needs tools/files/web/Google writes and so must not go to the local model."""
+    return bool(NEEDS_ACTION_PATTERN.search(task) or MULTISTEP_PATTERN.search(task)) and not google_read_only(task)
 HEAVY_PATTERN = re.compile(r"\b(?:audit|architecture|architect|security review|threat model|design review|code review)\b", re.I)
 STANDARD_PATTERN = re.compile(
     r"\b(?:implement|fix|bug|refactor|add (?:a |an )?(?:feature|test|endpoint)|write (?:a |the )?(?:test|function|script|code)|"
@@ -136,8 +162,10 @@ def heuristic_route(task: str) -> tuple[str, str, str]:
         return "heavy", "claude", "heuristic: review/audit keywords"
     if STANDARD_PATTERN.search(task):
         return "standard", "claude", "heuristic: implementation keywords"
-    if NEEDS_ACTION_PATTERN.search(task):
-        return "light", "claude", "heuristic: needs files, commands or web"
+    if google_read_only(task):
+        return "light", "local", "heuristic: simple Google read"
+    if needs_action(task):
+        return "light", "claude", "heuristic: needs files, commands, web, mail or calendar"
     if len(task) < 400:
         return "light", "local", "heuristic: short offline question"
     return "light", "claude", "heuristic: long request"
@@ -172,7 +200,7 @@ def llm_route(task: str) -> tuple[str, str, str]:
         tier = "light"
     if provider not in BUILTIN_PROVIDERS:
         provider = "claude"
-    if provider == "local" and NEEDS_ACTION_PATTERN.search(task):
+    if provider == "local" and needs_action(task):
         provider = "claude"
     return tier, provider, str(parsed.get("reason", ""))[:160]
 
@@ -234,7 +262,7 @@ def decide(
         reason=reason,
         explicit=bool(force or "provider" in override),
     )
-    route.fallbacks = [] if force else fallback_chain(route, needs_tools=bool(NEEDS_ACTION_PATTERN.search(task)))
+    route.fallbacks = [] if force else fallback_chain(route, needs_tools=needs_action(task))
     return route
 
 

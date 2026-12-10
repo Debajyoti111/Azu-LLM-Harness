@@ -15,7 +15,7 @@ See [docs/DESIGN.md](docs/DESIGN.md) for how it works and [docs/AUDIT.md](docs/A
 
 ## Gmail, Calendar and Drive (optional)
 
-After a one-time Google login (`python -m harness.google_auth login`, see [docs/GOOGLE_SETUP.md](docs/GOOGLE_SETUP.md)) the local model, Claude Code and Gemini can search and read mail, calendar and Drive. Sending mail and creating or changing events or files always asks you in Telegram first; there is no delete tool. `/google` shows the status.
+After a one-time Google login (`python -m harness.google_auth login`, see [docs/GOOGLE_SETUP.md](docs/GOOGLE_SETUP.md)) the local model, Claude Code and Gemini can search and read mail, calendar and Drive. They can also attach files and folders to mail, upload files and folders to Drive, block calendar time and check free/busy. Sending mail, uploading and creating or changing events or files always asks you in Telegram first (secret files can never be attached or uploaded); there is no delete tool. `/google` shows the status.
 
 ## Tests
 

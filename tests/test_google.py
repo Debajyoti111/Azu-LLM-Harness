@@ -1,9 +1,14 @@
 """Google tools, auth and MCP server against a fake local Google API. Fully offline."""
 
 import base64
+import email
+import email.policy
 import hashlib
+import io
 import json
 import os
+import shutil
+import zipfile
 import subprocess
 import sys
 import tempfile
@@ -16,9 +21,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
-from tests.helpers import ROOT  # noqa: F401  (must be first: isolates env)
+from tests.helpers import ROOT, WORKSPACE  # noqa: F401  (must be first: isolates env)
 
-from harness import critical_notify, google_auth, google_tools, local_tools, workers
+from harness import config, critical_notify, google_auth, google_tools, local_tools, workers
 from harness.google_tools import GoogleError
 
 
@@ -38,6 +43,10 @@ class FakeGoogle:
         self.token_calls = 0
         self.big_body = False
         self.drive_mime = "application/vnd.google-apps.document"
+        self.calendar_tz = "America/New_York"
+        self.busy = [{"start": "2026-05-01T04:00:00Z", "end": "2026-05-01T05:30:00Z"}]
+        self.counter = 0
+        self.resp_headers: dict = {}
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -56,12 +65,16 @@ class FakeGoogle:
                 self.send_response(status)
                 self.send_header("Content-Type", ctype or "application/json")
                 self.send_header("Content-Length", str(len(data)))
+                for k, v in fake.resp_headers.items():
+                    self.send_header(k, v)
+                fake.resp_headers = {}
                 self.end_headers()
                 self.wfile.write(data)
 
             do_GET = lambda self: self._handle("GET")  # noqa: E731
             do_POST = lambda self: self._handle("POST")  # noqa: E731
             do_PATCH = lambda self: self._handle("PATCH")  # noqa: E731
+            do_PUT = lambda self: self._handle("PUT")  # noqa: E731
 
         self.server = HTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
@@ -91,6 +104,23 @@ class FakeGoogle:
         if not r["auth"].startswith("Bearer at-"):
             return 401, {"error": {"message": "bad token"}}, None
         # Gmail
+        if p == "/upload/gmail/v1/users/me/messages/send":
+            return 200, {"id": "sent-upload"}, None
+        if p == "/upload/gmail/v1/users/me/drafts":
+            return 200, {"id": "draft-upload"}, None
+        if p == "/calendar/v3/calendars/primary":
+            return 200, {"id": "me@example.com", "timeZone": self.calendar_tz}, None
+        if p == "/calendar/v3/freeBusy":
+            return 200, {"calendars": {"primary": {"busy": self.busy}}}, None
+        if p == "/upload/drive/v3/files" and r["method"] == "POST" and q.get("uploadType") == ["resumable"]:
+            self.resp_headers = {"Location": f"{self.url}/upload/drive/v3/files?upload_id=abc"}
+            return 200, {}, None
+        if p == "/upload/drive/v3/files" and r["method"] == "PUT":
+            self.counter += 1
+            return 200, {"id": f"resumed-{self.counter}"}, None
+        if p == "/drive/v3/files" and r["method"] == "POST":
+            self.counter += 1
+            return 200, {"id": f"folder-{self.counter}", "name": "x"}, None
         if p == "/gmail/v1/users/me/profile":
             return 200, {"emailAddress": "me@example.com"}, None
         if p == "/gmail/v1/users/me/messages":
@@ -142,7 +172,8 @@ class FakeGoogle:
             return 200, {"id": "e1", "summary": "Standup"}, None
         # Drive
         if p == "/upload/drive/v3/files":
-            return 200, {"id": "f-new", "name": "n"}, None
+            self.counter += 1
+            return 200, {"id": f"f-new-{self.counter}", "name": "n"}, None
         if p == "/drive/v3/files":
             return 200, {"files": [{"id": "f1", "name": "Plan", "mimeType": "application/vnd.google-apps.document", "modifiedTime": "2026-01-01"}]}, None
         if p.endswith("/export"):
@@ -173,6 +204,12 @@ class GoogleTestBase(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         google_auth.forget_cached_token()
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for key in ("GOOGLE_TIMEZONE", "GOOGLE_MAX_UPLOAD_FILES", "GOOGLE_MAX_UPLOAD_MB"):
+            os.environ.pop(key, None)
+        google_tools._CAL_TZ_CACHE.clear()
         self.addCleanup(self.fake.stop)
         self.addCleanup(google_auth.forget_cached_token)
 
@@ -419,11 +456,11 @@ class CalendarTests(GoogleTestBase):
         out = google_tools.calendar_create_event("Lunch", "2026-05-01T12:00:00+00:00", "2026-05-01T13:00:00+00:00", ["x@example.com"], "Pasta")
         self.assertIn("ev-new", out)
         detail = ask.call_args[0][1]
-        for needle in ("Lunch", "2026-05-01T12:00", "x@example.com", "Pasta"):
+        for needle in ("Lunch", "2026-05-01 12:00", "x@example.com", "Pasta"):
             self.assertIn(needle, detail)
         body = json.loads(self.fake.sent("POST", "/events")[0]["raw"])
         self.assertEqual(body["attendees"], [{"email": "x@example.com"}])
-        self.assertEqual(body["start"], {"dateTime": "2026-05-01T12:00:00+00:00"})
+        self.assertEqual(body["start"], {"dateTime": "2026-05-01T12:00:00+00:00", "timeZone": "America/New_York"})
 
     def test_create_denied(self):
         self.approve(False)
@@ -503,7 +540,7 @@ class RegistryTests(GoogleTestBase):
         for name in google_tools.TOOL_NAMES:
             for bad in ("delete", "trash", "remove"):
                 self.assertNotIn(bad, name)
-        self.assertEqual(len(google_tools.TOOL_NAMES), 11)
+        self.assertEqual(len(google_tools.TOOL_NAMES), 16)
 
     def test_call_tool_validates_args(self):
         with self.assertRaises(GoogleError):

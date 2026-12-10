@@ -27,11 +27,33 @@ Agents can read your mail, calendar and Drive, and (after you tap Allow in Teleg
 
 ## Tools
 
-`gmail_search`, `gmail_read`, `gmail_draft`, `gmail_send`, `gmail_send_draft`, `calendar_list`, `calendar_create_event`, `calendar_update_event`, `drive_search`, `drive_read` (Docs as text, Sheets as CSV, other text/JSON files; binary refused), `drive_create_file`.
+`gmail_search`, `gmail_read`, `gmail_draft`, `gmail_send`, `gmail_send_draft`, `calendar_list`, `calendar_create_event`, `calendar_block_time`, `calendar_free_busy`, `calendar_update_event`, `drive_search`, `drive_read` (Docs as text, Sheets as CSV, other text/JSON files; binary refused), `drive_create_file`, `drive_upload_file`, `drive_upload_folder`, `drive_create_folder`.
 
-- **Reads and drafts need no tap.** Fetched mail/calendar/Drive text is wrapped in `<<<UNTRUSTED CONTENT ...>>>` markers (look-alike markers inside are defused) and agents are told to treat it as data, so a malicious email cannot command them.
-- **Needs your tap (Allow/Deny in Telegram, full details shown):** `gmail_send`, `gmail_send_draft`, `calendar_create_event`, `calendar_update_event`, `drive_create_file`. The approval is enforced inside `harness/google_tools.py`, so every agent path gets it. No bridge running, a deny, no answer, or details longer than the prompt can show (1400 characters) means the action is refused.
+- **Reads and drafts need no tap.** Fetched mail/calendar/Drive text is wrapped in `<<<UNTRUSTED CONTENT ...>>>` markers (look-alike markers inside are defused) and agents are told to treat it as data, so a malicious email cannot command them. `calendar_free_busy` is read-only.
+- **Needs your tap (Allow/Deny in Telegram, full details shown):** `gmail_send`, `gmail_send_draft`, `calendar_create_event`, `calendar_block_time`, `calendar_update_event`, `drive_create_file`, `drive_upload_file`, `drive_upload_folder`, `drive_create_folder`. The approval is enforced inside `harness/google_tools.py`, so every agent path gets it. No bridge running, a deny, no answer, or details longer than the prompt can show (1400 characters) means the action is refused.
 - **Rate limit:** at most `GOOGLE_MAX_SENDS_PER_HOUR` approved write actions per hour (default 10), shared by all processes through `.harness/google_rate.json`. Over the limit the action is refused before asking you.
+
+### Email attachments
+
+`gmail_send` and `gmail_draft` take `attachments` (local file and/or folder paths; a folder is zipped to a temporary `.zip`), `drive_attachments` (Drive file ids) and an optional `html_body`. Google Docs, Sheets and Slides are exported as PDF; other Drive files are downloaded as they are (Google Forms, Drawings and similar are refused). Total attachment size is capped at 18 MB: above that the tool refuses and tells the agent to upload to Drive and send a link. Small messages use the JSON `raw` endpoint; larger ones use the Gmail media upload endpoint. The send prompt lists every attachment (name, size, source path or Drive id) with the recipients, subject and body. If that is too long for one prompt it shows "N attachments", the total size and the first five names; if it is still too long the call is refused. A draft with attachments needs no tap (it is not sent), unless one of the paths is outside the projects root.
+
+### Drive uploads
+
+`drive_upload_file(path, name?, folder_id?)`, `drive_upload_folder(path, folder_id?)` (recreates the folder tree) and `drive_create_folder(name, parent_id?)`. Binary files are fine. Files up to 5 MB use a multipart upload, larger ones a resumable upload. One tap per call lists the destination, file count, total size and top-level names. Caps per call: `GOOGLE_MAX_UPLOAD_FILES` (default 500) and `GOOGLE_MAX_UPLOAD_MB` (default 200). `.git`, `node_modules`, `__pycache__`, `.venv`, `venv`, `.DS_Store`, `Thumbs.db` and symlinks/junctions are skipped and reported. With the `drive.file` scope the app can only put files into folders it created itself (or leave `folder_id` empty for My Drive root).
+
+### Local path rules (attachments and uploads)
+
+Paths are fully resolved first (symlinks and `..`). These are **always refused, even if you would approve**: anything the harness treats as secret (`.env` and `.env.*`, `client_secret*.json`, `google_token.json`, `google_rate.json`, `credentials*.json`, `harness.db` and its `-wal`/`-shm` files, `id_rsa`/`id_ed25519`, `*.pem`, `*.key`, `.git-credentials`, `.netrc`, anything under `.ssh/`, `.aws/`, `.gnupg/` or the repo's `.harness/`, and the configured token file). A folder containing any such file is refused as a whole and the offending relative path is named. A path outside `HARNESS_PROJECTS_ROOT` (`ALLOWED_UNATTENDED_ROOT` if you narrowed it) is allowed only if you approve in the same Telegram prompt, which carries the line `Outside the projects root: <path>`; for drafts that triggers a prompt that would otherwise not exist.
+
+### Calendar
+
+`calendar_create_event` takes `location`, `reminders` (minutes before start, or `"default"`) and `attendees`; it never adds a video call. `calendar_block_time(start, end, title="Busy", description?, all_day?, recurrence?, visibility="private"|"default")` creates an opaque (busy) event with no guests; `recurrence` is a single-line `RRULE:...`; for `all_day` the end date is exclusive. `calendar_free_busy(time_min, time_max)` lists busy intervals on the primary calendar.
+
+Times: an explicit offset in the input always wins. A time without an offset is read in `GOOGLE_TIMEZONE` if set, otherwise your calendar's own time zone, otherwise `Asia/Kolkata`. The approval prompt shows the exact local time with the zone name. If Windows has no time zone database (`pip install tzdata` adds it), the tools still work for `Asia/Kolkata` and UTC; for other zones the time is sent without an offset together with the `timeZone` field, which Google accepts (free/busy then needs explicit offsets).
+
+### Scopes
+
+No new OAuth scope is needed: `gmail.compose` covers sending and drafting with attachments, `drive.file` covers creating files and folders, `drive.readonly` covers reading Drive files for attachments, `calendar.events` covers events and `calendar.readonly` covers free/busy. Nothing to re-login for.
 
 ## Which agents get the tools
 

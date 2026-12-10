@@ -253,7 +253,25 @@ def _can_fall_back(provider: str, error: Exception, touched: bool = False) -> bo
     return limit or not touched or "not installed" in str(error) or "not found on PATH" in str(error)
 
 
+# Allow-list, not a pattern of "write-like" names: any tool not listed here (drafts, uploads, blocking
+# time, tools added later) counts as having changed something, so the fallback cannot repeat it.
+READ_ONLY_LOCAL_TOOLS = frozenset({
+    "list_dir", "read_file", "fetch_url", "web_search",
+    "gmail_search", "gmail_read", "calendar_list", "calendar_free_busy", "drive_search", "drive_read",
+})
+
+
+def _is_touching_tool(provider: str, text: str) -> bool:
+    """Read-only local tools (list/read/fetch/search) do not make a fallback unsafe."""
+    if provider != "local":
+        return True
+    return text.removeprefix("local tool: ").strip() not in READ_ONLY_LOCAL_TOOLS
+
+
 def _warning_text(provider: str, model: str, error: Exception, nxt: tuple[str, str]) -> str:
+    if provider == "local" and not getattr(error, "limit", False):
+        reason = re.sub(r"^(?:Local model failed: )?(?:\w+Error: )?", "", str(error))[:120]
+        return f"⚠️ Local model can't do this ({reason}), handing to {nxt[0]}/{nxt[1]}."
     what = "hit a usage/rate limit" if getattr(error, "limit", False) else f"failed ({str(error)[:200]})"
     return f"⚠️ {provider}/{model} {what}. Falling back to {nxt[0]}/{nxt[1]}."
 
@@ -307,7 +325,7 @@ async def run_turn(
                     if event.kind == "final":
                         final = event
                     else:
-                        if event.kind == "tool":
+                        if event.kind == "tool" and _is_touching_tool(provider, event.text):
                             touched = True
                         await _emit(emit, event)
                 if final is None:

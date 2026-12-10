@@ -81,6 +81,7 @@ notepad .env
 | `LOCAL_ROUTER_MODEL` | `qwen2.5-coder:7b` | no | Ollama model used for routing, project naming and offline answers. |
 | `OLLAMA_URL` | `http://localhost:11434/api/chat` | no | Ollama chat endpoint. |
 | `ROUTER_TIMEOUT_S` | `8` | no | Seconds the router waits for Ollama before falling back to keyword rules. |
+| `LOCAL_MAX_TOKENS` | `400` | no | Cap on the local model's answer length. It replies in 2-3 sentences, or says it can't and the task is handed to Claude, then Gemini, automatically. |
 | `HARNESS_PROJECTS_ROOT` | `E:\Personal_Projects` | set it | Your projects folder. `/create <name>` makes `<root>\<name>`, temp projects go under `<root>\_harness_tmp`, and agents may work under it without asking. The line is commented out in `.env.example`: uncomment it and change it to your own folder (the default is the author's path). |
 | `ALLOWED_UNATTENDED_ROOT` | `HARNESS_PROJECTS_ROOT` | no | Optional narrower (or different) root where agents may work without approval. Leave empty unless you want that. Reads, writes and shell paths outside it ask you first. |
 | `SCRATCH_ROOT` | `<projects root>\_harness_tmp` | no | Folder for temporary projects. |
@@ -93,6 +94,9 @@ notepad .env
 | `ALERT_EMAIL_TO`, `SMTP_HOST`, `SMTP_PORT` (default `587`), `SMTP_USER`, `SMTP_PASS` | empty | no | Critical-only alerts by email. The hook code also reads `SMTP_FROM` (defaults to `ALERT_EMAIL_TO`); it is not in `.env.example`. Alerts also go to Telegram using the bot settings above. |
 | `GOOGLE_CLIENT_SECRET_FILE` | `client_secret.json` (repo root) | no | Path to the Google OAuth client JSON. See step 8. |
 | `GOOGLE_MAX_SENDS_PER_HOUR` | `10` | no | Cap on approved Google write actions per hour. |
+| `GOOGLE_TIMEZONE` | calendar's zone, else `Asia/Kolkata` | no | Zone for calendar times given without an offset. |
+| `GOOGLE_MAX_UPLOAD_FILES` | `500` | no | Max files per email-attachment folder or Drive upload call. |
+| `GOOGLE_MAX_UPLOAD_MB` | `200` | no | Max total size per Drive upload call (email attachments are capped at 18 MB). |
 
 Other variables the code reads but `.env.example` does not list: `GEMINI_LIGHT_MODEL` (default `gemini-3.5-flash-lite`), `GEMINI_HYDROGEN_MODEL` (default `gemini-4-hydrogen`), `DEFAULT_PROJECT_DIR` (default: the projects root), `AGENTS_FILE` (default `agents.json` in the repo root), `CLAUDE_ALLOWED_TOOLS` (default `Read,Glob,Grep,Bash,Edit,Write,WebSearch,WebFetch`), `GOOGLE_TOKEN_FILE` (default `.harness\google_token.json`). Leave them alone unless you know you need them.
 

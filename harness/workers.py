@@ -421,7 +421,12 @@ async def stream_cli_agent(name: str, spec: dict, prompt: str, cwd: Path) -> Asy
 # Local Ollama — token streaming, plus the scoped tool loop for file/URL questions
 # ---------------------------------------------------------------------------
 
-LOCAL_SYSTEM_PROMPT = "You are a helpful senior engineer on Windows PowerShell. Give clear, accurate, concise answers."
+LOCAL_SYSTEM_PROMPT = (
+    "You are a concise assistant on Windows PowerShell with NO tools in this chat. Reply with the key result in at most "
+    "2-3 short sentences: no preamble, no apologies, never repeat the request. If the task needs files, mail, calendar, "
+    "drive, commands, web access or code changes, or you cannot do it, reply exactly: I can't do this because <short reason>. "
+    "Never write tool calls or JSON as your answer."
+)
 LOCAL_GIVE_UP_MARKERS = ("unable to access", "cannot access", "can't perform", "insufficient data", "no instant results")
 
 
@@ -438,7 +443,7 @@ def _ollama_stream_blocking(messages: list[dict], on_token: Callable[[str], None
         "messages": messages,
         "stream": True,
         "keep_alive": "30m",
-        "options": {"num_ctx": 16384, "temperature": 0.2, "top_p": 0.9},
+        "options": {"num_ctx": 16384, "temperature": 0.2, "top_p": 0.9, "num_predict": config.LOCAL_MAX_TOKENS},
     }
     req = urllib.request.Request(
         config.OLLAMA_URL,
@@ -485,10 +490,26 @@ async def _thread_stream(func: Callable[[Callable[[Event], None]], str]) -> Asyn
             return
 
 
-async def stream_local(prompt: str, cwd: Path) -> AsyncIterator[Event]:
-    from harness.local_tools import select_local_tools, run_local_tool_loop
+def current_request(prompt: str) -> str:
+    """The user's actual request, without the injected <conversation_history> block."""
+    end = prompt.rfind("</conversation_history>")
+    marker = "Current request: "
+    if end != -1:
+        pos = prompt.find(marker, end)
+        if pos != -1:
+            return prompt[pos + len(marker):]
+    return prompt
 
-    tools = select_local_tools(prompt)
+
+_RAW_START = ("{", "[", "```", "<tool_call")
+
+
+async def stream_local(prompt: str, cwd: Path) -> AsyncIterator[Event]:
+    from harness.local_tools import check_local_answer, run_local_tool_loop, select_local_tools
+
+    # The prompt already carries the project's recent turns (db.format_prompt_with_context), so follow-ups
+    # resolve against them. Tools are chosen from the current request only, not from words in old history.
+    tools = select_local_tools(current_request(prompt))
     stop = threading.Event()  # set when the job is cancelled, so the worker thread stops between tool calls
 
     if tools:
@@ -497,7 +518,15 @@ async def stream_local(prompt: str, cwd: Path) -> AsyncIterator[Event]:
     else:
         def work(emit: Callable[[Event], None]) -> str:
             messages = [{"role": "system", "content": LOCAL_SYSTEM_PROMPT}, {"role": "user", "content": prompt}]
-            return _ollama_stream_blocking(messages, lambda tok: emit(Event("text", tok)))
+            seen: list[str] = []
+
+            def on_token(tok: str) -> None:
+                seen.append(tok)
+                # Never live-stream what looks like a raw tool-call blob; it is rejected at the end.
+                if not "".join(seen).lstrip().startswith(_RAW_START):
+                    emit(Event("text", tok))
+
+            return _ollama_stream_blocking(messages, on_token)
 
     try:
         async for event in _thread_stream(work):
@@ -505,6 +534,10 @@ async def stream_local(prompt: str, cwd: Path) -> AsyncIterator[Event]:
                 reply = _clean_local_output(event.text)
                 if not reply or any(m in reply.lower() for m in LOCAL_GIVE_UP_MARKERS):
                     raise WorkerError("Local model lacks the data for this request")
+                try:
+                    check_local_answer(reply)
+                except RuntimeError as exc:
+                    raise WorkerError(f"Local model failed: {exc}") from exc
                 yield Event("final", reply)
             else:
                 yield event

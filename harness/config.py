@@ -37,6 +37,8 @@ def _env_int(name: str, default: int) -> int:
 OLLAMA_URL = _env("OLLAMA_URL", "http://localhost:11434/api/chat")
 LOCAL_MODEL = _env("LOCAL_ROUTER_MODEL", "qwen2.5-coder:7b")
 ROUTER_TIMEOUT_S = _env_int("ROUTER_TIMEOUT_S", 8)
+# Cap on tokens the local model generates for an answer (Ollama num_predict). Keeps replies short.
+LOCAL_MAX_TOKENS = _env_int("LOCAL_MAX_TOKENS", 400)
 
 # --- Gemini / Antigravity ---
 GEMINI_LIGHT_MODEL = _env("GEMINI_LIGHT_MODEL", "gemini-3.5-flash-lite")
