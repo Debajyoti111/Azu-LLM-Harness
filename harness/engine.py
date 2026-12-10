@@ -263,16 +263,28 @@ READ_ONLY_LOCAL_TOOLS = frozenset({
 
 
 def _is_touching_tool(provider: str, text: str) -> bool:
-    """Read-only local tools (list/read/fetch/search) do not make a fallback unsafe."""
+    """Read-only local tools (list/read/fetch/search) and failed or refused calls do not make a fallback unsafe."""
     if provider != "local":
         return True
-    return text.removeprefix("local tool: ").strip() not in READ_ONLY_LOCAL_TOOLS
+    name = text.removeprefix("local tool: ").strip()
+    return not name.endswith("(failed)") and name not in READ_ONLY_LOCAL_TOOLS
 
 
-def _warning_text(provider: str, model: str, error: Exception, nxt: tuple[str, str]) -> str:
+def clean_reason(error: Exception | str) -> str:
+    """An error as a short reason for people: no 'Local model failed:' or exception class prefixes."""
+    text = str(error)
+    for _ in range(3):
+        text = re.sub(r"^\s*(?:Local model failed:\s*|[A-Z]\w*(?:Error|Exception):\s*)", "", text)
+    return text.strip() or "unknown error"
+
+
+def _warning_text(provider: str, model: str, error: Exception, nxt: tuple[str, str], pinned: bool = False) -> str:
     if provider == "local" and not getattr(error, "limit", False):
-        reason = re.sub(r"^(?:Local model failed: )?(?:\w+Error: )?", "", str(error))[:120]
-        return f"⚠️ Local model can't do this ({reason}), handing to {nxt[0]}/{nxt[1]}."
+        reason = clean_reason(error)[:120]
+        if pinned:
+            return (f"⚠️ Pinned model local couldn't do this ({reason}), so I'm using {nxt[0]}/{nxt[1]} for this request. "
+                    "`/model auto` stops pinning.")
+        return f"⚠️ Local model couldn't do this ({reason}), handing to {nxt[0]}/{nxt[1]}."
     what = "hit a usage/rate limit" if getattr(error, "limit", False) else f"failed ({str(error)[:200]})"
     return f"⚠️ {provider}/{model} {what}. Falling back to {nxt[0]}/{nxt[1]}."
 
@@ -314,6 +326,10 @@ async def run_turn(
         await _emit(emit, Event("status", f"{project_dir} is outside {config.ALLOWED_ROOT}: tools that need approval are denied."))
 
     candidates = [(route.provider, route.model), *route.fallbacks]
+    # Gmail/Calendar/Docs/Sheets/Drive on the local model: no surprise hand-over (LOCAL_GOOGLE_HANDOVER=on allows it).
+    local_google = route.provider == "local" and router.google_action(task, pending) and not router.google_handover_enabled()
+    if local_google:
+        candidates = candidates[:1]
     used: list[str] = []
     last_error: Exception | None = None
     run_task = task  # what the agent is told; gains a hand-over note after a half-done attempt
@@ -323,6 +339,7 @@ async def run_turn(
         used.append(f"{provider}/{model}")
         retried_fresh = False
         touched = False
+        touched_tools: list[str] = []
         while True:
             used_resume = False
             try:
@@ -334,6 +351,7 @@ async def run_turn(
                     else:
                         if event.kind == "tool" and _is_touching_tool(provider, event.text):
                             touched = True
+                            touched_tools.append(event.text.removeprefix("local tool: ").strip())
                         await _emit(emit, event)
                 if final is None:
                     raise WorkerError(f"{provider} returned no result")
@@ -365,10 +383,24 @@ async def run_turn(
             while nxt_index < len(candidates) and candidates[nxt_index][0] == "claude":
                 nxt_index += 1
         if nxt_index >= len(candidates) or not _can_fall_back(provider, last_error, touched):
+            if provider == "local" and touched and last_error is not None:
+                last_error = WorkerError(
+                    f"Local model couldn't finish ({clean_reason(last_error)[:160]}). It already ran "
+                    f"{', '.join(dict.fromkeys(touched_tools))}, so I did not hand this to another agent, which could do it "
+                    "twice. Check the result, then ask again."
+                )
             break
         nxt = candidates[nxt_index]
         if touched:
             run_task = task + HANDOFF_NOTE.format(who=f"{provider}/{model}", why=str(last_error)[:120])
         index = nxt_index
-        await _emit(emit, Event("warning", _warning_text(provider, model, last_error, nxt), {"provider": nxt[0], "model": nxt[1]}))
+        pinned = provider == "local" and str(project.get("pinned_model") or "").lower() == "local"
+        await _emit(emit, Event("warning", _warning_text(provider, model, last_error, nxt, pinned), {"provider": nxt[0], "model": nxt[1]}))
+    if local_google and last_error is not None and not touched:
+        text = (f"The local model couldn't do this ({clean_reason(last_error)[:160]}). Try spelling it out, e.g. "
+                "\"email bob@x.com subject: Lunch body: see you at noon\", or start your message with \"use claude\" to have Claude do it.")
+        await _emit(emit, Event("final", text))
+        return TurnResult(provider, model, text, route, time.monotonic() - started, fallbacks_used=[])
+    if last_error is not None and provider == "local" and not touched:
+        raise WorkerError(f"Local model couldn't do this ({clean_reason(last_error)[:200]}).")
     raise last_error or WorkerError("No provider could run the request")

@@ -71,7 +71,7 @@ class WebEngineTests(unittest.TestCase):
             result = self.run_turn("what is the latest python version", events)
         self.assertEqual((result.provider, result.text), ("claude", "claude handled it"))
         warnings = [e.text for e in events if e.kind == "warning"]
-        self.assertTrue(warnings and "Local model can't do this" in warnings[0], warnings)
+        self.assertTrue(warnings and "Local model couldn't do this" in warnings[0], warnings)
         self.assertEqual([m["provider"] for m in db.get_messages(self.project["id"], db_path=self.db_path)], ["claude"])
 
 

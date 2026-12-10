@@ -427,6 +427,13 @@ LOCAL_SYSTEM_PROMPT = (
     "drive, commands, web access or code changes, or you cannot do it, reply exactly: I can't do this because <short reason>. "
     "Never write tool calls or JSON as your answer."
 )
+CLAIMED_ACTION = re.compile(
+    r"\b(?:e-?mail|mail|message|draft|event|invite|meeting|file|doc(?:ument)?|sheet|spreadsheet|folder)s?\b[^.\n]{0,40}"
+    r"\b(?:(?:has|have|was|were|is|been)\s+)?(?:sent|saved|created|uploaded|scheduled|blocked|deleted|attached|added)\b|"
+    r"\b(?:I(?:'ve| have)?|I've just|just)\s+(?:sent|saved|created|uploaded|scheduled|blocked|deleted|attached)\b|"
+    r"\bapproved in telegram\b",
+    re.I,
+)
 LOCAL_GIVE_UP_MARKERS = ("unable to access", "cannot access", "can't perform", "insufficient data", "no instant results")
 
 
@@ -525,7 +532,15 @@ async def stream_local(prompt: str, cwd: Path) -> AsyncIterator[Event]:
         # model improvise a refusal (it used to echo old chat text such as "the local model has no mail access").
         capable, why = router.local_capable(task)
         if not capable:
-            raise WorkerError(why or "this Google request needs Claude")
+            if router.google_handover_enabled():
+                raise WorkerError(why or "this Google request needs Claude")
+            reason = (why or "it needs more than a simple form").removeprefix("needs Claude (").rstrip(")")
+            text = (f"The local model doesn't do this kind of request ({reason}). Start your message with \"use claude\" "
+                    "to have Claude do it, or ask for one simple action (send, draft, block time, create or append).")
+            if why == router.GOOGLE_SIGN_IN_LINE:
+                text = why
+            yield Event("final", text)
+            return
 
     web = not intent and router.local_web_lookup(task)
     tools = [] if intent or web else select_local_tools(task)
@@ -544,7 +559,8 @@ async def stream_local(prompt: str, cwd: Path) -> AsyncIterator[Event]:
 
     if intent:
         def work(emit: Callable[[Event], None]) -> str:
-            return local_forms.run_form(prompt, task, intent, lambda name: emit(Event("tool", f"local tool: {name}")), stop=stop)
+            return local_forms.run_form(prompt, task, intent, lambda name: emit(Event("tool", f"local tool: {name}")), stop=stop,
+                                        project_dir=cwd)
     elif web:
         def work(emit: Callable[[Event], None]) -> str:
             from harness import web_search
@@ -574,6 +590,9 @@ async def stream_local(prompt: str, cwd: Path) -> AsyncIterator[Event]:
                         check_local_answer(reply)
                     except RuntimeError as exc:
                         raise WorkerError(f"Local model failed: {exc}") from exc
+                    if not tools and not web and CLAIMED_ACTION.search(reply):
+                        # Plain chat has no tools: "Email sent ... approved in Telegram" would be made up.
+                        raise WorkerError("the local model claimed an action it has no tool for")
                 yield Event("final", reply)
             else:
                 yield event

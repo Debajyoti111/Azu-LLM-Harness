@@ -23,7 +23,8 @@ from collections.abc import Callable
 from harness import google_docs, google_tools
 from harness.local_tools import LocalModelError, _ollama_chat, check_local_answer
 
-DOC_INTENTS = ("docs_create", "docs_append", "docs_replace", "docs_read", "sheets_create", "sheets_append", "sheets_update", "sheets_read")
+DOC_INTENTS = ("docs_create", "docs_append", "docs_replace", "docs_read", "sheets_create", "sheets_append", "sheets_update", "sheets_read",
+               "drive_upload")
 READ_ONLY = ("docs_read", "sheets_read", "sheets_get_info", "drive_search")
 
 _POLITE = r"(?:(?:please|pls|kindly)\s+)?(?:(?:can|could|would|will) you\s+(?:please\s+)?)?"
@@ -52,6 +53,91 @@ _CELL_REF = re.compile(r"(?:(?:'[^'\n]{1,100}'|[A-Za-z0-9_]{1,100})!)?[A-Za-z]{1
 
 class Refuse(Exception):
     """A short reply to the user instead of a tool call (missing or unusable details)."""
+
+
+def _too_big(reason: str) -> None:
+    from harness import router
+
+    if router.google_handover_enabled():
+        raise LocalModelError(reason)
+    raise Refuse(f"The local model doesn't do this one ({reason}). Start your message with \"use claude\" to have Claude do it.")
+
+
+_QUOTED = re.compile(r"[\"“]([^\"”\n]{1,2000})[\"”]")
+_TITLE = re.compile(r"\b(?:called|titled|named|title)\s*:?\s*[\"“]?([^\"”\n]{1,200}?)[\"”]?(?=\s+(?:with|and|containing|saying|that|having)\b|[.\n]|$)", re.I)
+_DOC_TEXT = re.compile(r"\b(?:with (?:the )?(?:text|content|body|words)|containing|saying|that says|text)\s*:?\s*[\"“]?(.+?)[\"”]?\s*$", re.I | re.S)
+_APPEND_TEXT = re.compile(
+    r"^\s*" + _POLITE + r"(?:append|add|write|put|insert)\s+[\"“]?(.+?)[\"”]?\s+(?:to|into|in|at the end of)\s+(?:the\s+|my\s+|this\s+|that\s+)?"
+    r"(?:google\s+)?(?:doc|docs|document|https?://)", re.I | re.S)
+_REPLACE_PAIR = re.compile(r"\b(?:replace|change|swap)\s+[\"“]?(.+?)[\"”]?\s+(?:with|to|by)\s+[\"“]?(.+?)[\"”]?(?=\s+in\s+|\s*$)", re.I | re.S)
+_ROW_TEXT = re.compile(r"\b(?:rows?|line|entry|record)\s*(?:with|of)?\s*:?\s*(.+?)\s+(?:to|into|in|at the end of)\s+(?:the\s+|my\s+|this\s+|that\s+)?"
+                       r"(?:google\s+)?(?:sheet|spreadsheet|https?://|[A-Za-z0-9_\-]{25,})", re.I | re.S)
+_ROWS_CREATE = re.compile(r"\b(?:with\s+)?(?:rows?|columns?|headers?)\s*:?\s*(.+)$", re.I | re.S)
+_SET_VALUE = re.compile(r"\b(?:to|=|as|with)\s+[\"“]?(.+?)[\"”]?(?=\s+(?:in|on)\b|\s*$)", re.I | re.S)
+
+
+def _cells(text: str) -> list:
+    out = []
+    for c in (c.strip().strip("\"“”'") for c in re.split(r",|\t|\|", text)):
+        if re.fullmatch(r"-?\d+", c):
+            out.append(int(c))
+        elif c:
+            out.append(c)
+    return out
+
+
+def _upload_names(task: str) -> list[str]:
+    m = re.search(r"\b(?:upload|put|save|copy|back\s*up|backup)\s+(.+?)\s+(?:to|in|into|on|onto)\s+(?:my\s+|the\s+)?(?:google\s+)?drive\b", task, re.I | re.S)
+    if not m:
+        return []
+    names = []
+    for part in re.split(r",|\band\b|&", m.group(1)):
+        part = re.sub(r"^(?:the|my|this|that|file|folder|directory)\s+|\s+(?:file|folder|directory)$", "", part.strip().strip("\"“”'`"), flags=re.I).strip()
+        if part and part.lower() not in ("it", "this", "that", "them", "everything", "all", "files", "stuff", "file", "folder", "directory") and len(part.split()) <= 3:
+            names.append(part)
+    return names
+
+
+def py_fields(intent: str, task: str) -> dict:
+    """What rules can read without the model. Values still go through the same 'must be in your message' checks."""
+    t = re.sub(r"https?://\S+", " ", task)
+    quoted = _QUOTED.findall(t)
+    out: dict = {}
+    if intent in ("docs_create", "sheets_create"):
+        m = _TITLE.search(t)
+        if m:
+            out["title"] = m.group(1).strip()
+    if intent == "docs_create":
+        m = _DOC_TEXT.search(t[_TITLE.search(t).end():] if _TITLE.search(t) else t)
+        if m:
+            out["text"] = m.group(1).strip()
+    elif intent == "docs_append":
+        m = _APPEND_TEXT.search(task)
+        literal = m and not re.match(r"(?i)(?:the|my|our|this|that|some|a|an|today'?s|all)\b", m.group(1).strip())
+        out["text"] = quoted[0] if quoted else (m.group(1).strip() if literal else "")
+    elif intent == "docs_replace":
+        if len(quoted) >= 2:
+            out["find"], out["replace"] = quoted[0], quoted[1]
+        else:
+            m = _REPLACE_PAIR.search(t)
+            if m:
+                out["find"], out["replace"] = m.group(1).strip(), m.group(2).strip()
+    elif intent == "sheets_append":
+        m = _ROW_TEXT.search(task)
+        if m:
+            out["rows"] = [_cells(m.group(1))]
+    elif intent == "sheets_create":
+        m = _ROWS_CREATE.search(t)
+        if m:
+            out["rows"] = [_cells(r) for r in re.split(r";|\n|\s+and\s+(?=\S+\s*,)", m.group(1)) if r.strip()]
+    elif intent == "sheets_update":
+        refs = [r.group(0) for r in _CELL_REF.finditer(t)]
+        if len(refs) == 1:
+            out["range"] = refs[0]
+            m = _SET_VALUE.search(t[t.find(refs[0]) + len(refs[0]):])
+            if m:
+                out["values"] = [_cells(m.group(1))]
+    return {k: v for k, v in out.items() if v}
 
 
 def _kind(task: str) -> str | None:
@@ -83,7 +169,22 @@ def raw_intent(task: str) -> str | None:
     return "sheets_read" if _READ.search(task) else None
 
 
+_UPLOAD = re.compile(
+    r"^\s*" + _POLITE + r"(?:upload|put|save|copy|back\s*up|backup)\b.+?\b(?:to|in|into|on|onto)\s+(?:my\s+|the\s+)?(?:google\s+)?drive\b",
+    re.I | re.S,
+)
+
+
 def classify(task: str) -> tuple[str | None, str]:
+    if _UPLOAD.search(task):
+        from harness import local_forms
+
+        judgment = local_forms.ATTACH_JUDGMENT.search(task)
+        if judgment:
+            return None, f"needs Claude (choosing the files: {judgment.group(0).lower()})"
+        if not _upload_names(task):
+            return None, "needs Claude (it doesn't name the file or folder)"
+        return "drive_upload", ""
     intent = raw_intent(task)
     if intent is None:
         return None, ""
@@ -177,8 +278,12 @@ def _model_json(system: str, task: str, keys: tuple[str, ...], num_predict: int 
         user = f"Request: {task}"
         if attempt:
             user += f"\n\n(Your last reply was invalid: {last}. Reply with JSON using the keys {', '.join(keys)}.)"
-        content = str(_ollama_chat([{"role": "system", "content": system}, {"role": "user", "content": user}],
-                                   fmt="json", num_predict=num_predict).get("content", ""))
+        try:
+            content = str(_ollama_chat([{"role": "system", "content": system}, {"role": "user", "content": user}],
+                                       fmt="json", num_predict=num_predict).get("content", ""))
+        except Exception as exc:  # noqa: BLE001 - model down or timed out: use what the rules found
+            last = str(exc)[:80]
+            continue
         try:
             data = json.loads(content)
             if isinstance(data, dict) and any(k in data for k in keys):
@@ -186,7 +291,7 @@ def _model_json(system: str, task: str, keys: tuple[str, ...], num_predict: int 
             last = "missing the expected keys"
         except json.JSONDecodeError as exc:
             last = str(exc)[:80]
-    raise LocalModelError(f"local model returned invalid form JSON twice ({last})")
+    return {}  # Python-first: the caller uses what the rules found, and asks one question for anything missing
 
 
 _RULES = ("Copy text exactly as the user wrote it; never invent, translate or add words. Use \"\" for anything the user "
@@ -219,7 +324,7 @@ def _rows_from_user(value: object, task: str) -> list[list]:
             if text and text not in low:
                 raise Refuse(f"The value \"{str(cell)[:40]}\" isn't in your message, so I won't write it. Please list the exact values.")
     if sum(1 for r in rows for c in r if isinstance(c, str) and c.startswith("=")) > 1:
-        raise LocalModelError("formulas across several cells need Claude")
+        _too_big("formulas in several cells")
     return rows
 
 
@@ -255,16 +360,46 @@ def _failure(what: str, exc: Exception) -> str:
     return f"{what}: {message[:300]}"
 
 
-def run(task: str, entries: list[tuple[str, str]], intent: str, emit: Callable[[str], None], stop=None) -> str:
+def run(task: str, entries: list[tuple[str, str]], intent: str, emit: Callable[[str], None], stop=None, project_dir=None) -> str:
     try:
-        return _run(task, entries, intent, emit, stop)
+        return _run(task, entries, intent, emit, stop, project_dir)
     except Refuse as exc:
         return str(exc)
 
 
-def _run(task: str, entries: list[tuple[str, str]], intent: str, emit: Callable[[str], None], stop) -> str:
+def _upload(task: str, emit: Callable[[str], None], stop, project_dir) -> str:
+    from pathlib import Path
+
+    from harness import local_forms
+
+    try:
+        paths = local_forms.resolve_attachments(_upload_names(task), project_dir)
+    except local_forms.AttachmentQuestion as exc:
+        raise Refuse(str(exc).replace("attach", "upload")) from None
+    done = []
+    for path in paths:
+        _check_stop(stop)
+        name = "drive_upload_folder" if Path(path).is_dir() else "drive_upload_file"
+        emit(name)
+        try:
+            result = getattr(google_tools, name)(path)
+        except google_tools.GoogleError as exc:
+            return _failure("Not uploaded", exc) if not done else f"Uploaded {', '.join(done)}; then: {_failure('not uploaded', exc)}"
+        done.append(Path(path).name)
+        last = str(result)
+    return last if len(done) == 1 else f"Uploaded {', '.join(done)} to Drive."
+
+
+def _run(task: str, entries: list[tuple[str, str]], intent: str, emit: Callable[[str], None], stop, project_dir=None) -> str:
+    if intent == "drive_upload":
+        return _upload(task, emit, stop, project_dir)
     system, keys = PROMPTS[intent]
-    data = _model_json(system + _RULES, task, keys)
+    data = py_fields(intent, task)
+    linked = re.search(r"https?://|(?<![\w-])[A-Za-z0-9_\-]{25,}(?![\w-])", task)
+    wanted = [k for k in keys if k not in ("tab", "question") and (k != "name" or not linked)]
+    if any(k not in data for k in wanted) or intent.endswith("_read"):
+        model = _model_json(system + _RULES, task, keys)
+        data = {**{k: v for k, v in model.items() if v not in (None, "", [])}, **data}
     kind = "docs" if intent.startswith("docs") else "sheets"
 
     if intent == "docs_create":
@@ -367,7 +502,7 @@ def _run(task: str, entries: list[tuple[str, str]], intent: str, emit: Callable[
     body = _unwrap(content)
     if question and _READ.search(question) and len(question) > 3 and not re.fullmatch(r"(?i)\s*(?:read|open|show)( it| me)?\s*", question):
         if len(body) > LONG_DOC_CHARS:
-            raise LocalModelError("the document is too long for the local model to answer from")
+            _too_big("the document is too long to answer from locally")
         return _answer(question, content, source)
     shown = body[:1500]
     more = f"\n… ({len(body) - 1500} more characters; ask me a question about it)" if len(body) > 1500 else ""

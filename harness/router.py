@@ -5,6 +5,7 @@ This one answers most messages in microseconds and degrades to heuristics on any
 """
 
 import json
+import os
 import re
 import urllib.error
 import urllib.request
@@ -153,6 +154,12 @@ _MY_GOOGLE = re.compile(
     r"\b(?:gmail|google (?:calendar|drive)|(?:my|the user's) (?:e-?mails?|mail|inbox|calendar|drive|google drive|meetings|schedule)|inbox)\b",
     re.I,
 )
+def google_handover_enabled() -> bool:
+    """LOCAL_GOOGLE_HANDOVER=on lets a failed local Gmail/Calendar/Docs/Sheets/Drive request go to Claude/Gemini.
+    Default off: the local model does those itself, or says in one sentence what it needs."""
+    return os.environ.get("LOCAL_GOOGLE_HANDOVER", "off").strip().lower() in ("on", "1", "true", "yes")
+
+
 GOOGLE_SIGN_IN_LINE = "Google isn't signed in: run python -m harness.google_auth login"
 
 
@@ -232,6 +239,9 @@ def extract_prompt_override(task: str, extra_agents: list[str] | None = None) ->
 
 def heuristic_route(task: str, pending: dict | None = None) -> tuple[str, str, str]:
     """Classify without any model call. Returns (tier, provider, reason)."""
+    form_ok, form_why = local_capable(task, pending)
+    if form_ok and form_why.startswith("form"):  # a plain email/calendar/Docs form, even if it says "build" or "review"
+        return "light", "local", f"heuristic: local form ({form_why.removeprefix('form: ')})"
     if HEAVY_PATTERN.search(task):
         return "heavy", "claude", "heuristic: review/audit keywords"
     if STANDARD_PATTERN.search(task):

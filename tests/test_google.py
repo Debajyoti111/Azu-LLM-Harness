@@ -689,8 +689,10 @@ class WiringTests(GoogleTestBase):
     def test_local_tools_only_when_configured_and_relevant(self):
         names = lambda task: {t["function"]["name"] for t in local_tools.select_local_tools(task)}  # noqa: E731
         from harness import google_docs
-        local_google = set(google_tools.TOOL_NAMES) - set(google_docs.TOOL_NAMES)  # Docs/Sheets go through local_forms
-        self.assertEqual(local_google & names("check my inbox for mail from Bob"), local_google)
+        # The free-form loop only ever gets read tools; every Google write goes through the form path.
+        self.assertEqual(set(google_tools.TOOL_NAMES) & names("check my inbox for mail from Bob"), set(google_tools.LOCAL_LOOP_READ_TOOLS))
+        writes = {t["name"] for t in google_tools.TOOLS if t["write"]} | {"gmail_draft"}
+        self.assertFalse(writes & names("send an email and draft a reply and upload to drive and add calendar events"))
         self.assertFalse(names("check my inbox for mail from Bob") & set(google_docs.TOOL_NAMES))
         self.assertTrue("calendar_list" in names("what meetings do I have tomorrow?"))
         self.assertTrue("drive_read" in names("find the budget document"))

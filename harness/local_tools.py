@@ -268,7 +268,7 @@ def select_local_tools(task: str) -> list[dict]:
         from harness import google_auth, google_tools
 
         if google_auth.is_configured():
-            tools += google_tools.openai_schemas()
+            tools += google_tools.openai_schemas(read_only=True)
     return tools
 
 
@@ -437,8 +437,11 @@ def run_local_tool_loop(task: str, project_dir: Path, tools: list[dict], on_tool
                 raise LocalModelError(f"local model called a tool it does not have: '{name}'")
         for name, args in calls:
             check_stop()
-            on_tool(name)
-            messages.append({"role": "tool", "content": execute_local_tool(name, args, project_dir, config.ALLOWED_ROOT)})
+            result = execute_local_tool(name, args, project_dir, config.ALLOWED_ROOT)
+            # Reported after it ran: a call that failed or was refused changed nothing, so it must not block the
+            # hand-over to another agent (engine._is_touching_tool reads the "(failed)" marker).
+            on_tool(name if not str(result).startswith("Error") else f"{name} (failed)")
+            messages.append({"role": "tool", "content": result})
     answer = str(_ollama_chat(messages).get("content", ""))
     check_local_answer(answer)
     return answer

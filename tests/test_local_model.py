@@ -120,7 +120,7 @@ class LocalEngineTests(unittest.TestCase):
         self.assertEqual(result.provider, "claude")
         self.assertEqual(result.text, "claude handled it")
         warnings = [e.text for e in events if e.kind == "warning"]
-        self.assertTrue(warnings and "Local model can't do this" in warnings[0] and "claude/haiku" in warnings[0], warnings)
+        self.assertTrue(warnings and "Local model couldn't do this" in warnings[0] and "claude/haiku" in warnings[0], warnings)
         self.assertFalse(any("text_to_speech" in e.text for e in events if e.kind == "text"))
         stored = db.get_messages(self.project["id"], db_path=self.db_path)
         self.assertEqual([m["provider"] for m in stored], ["claude"])  # the failed local turn is not history

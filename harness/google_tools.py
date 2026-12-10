@@ -1285,14 +1285,17 @@ TOOL_NAMES: list[str] = [t["name"] for t in TOOLS]
 _BY_NAME = {t["name"]: t for t in TOOLS}
 
 
-def openai_schemas() -> list[dict]:
+LOCAL_LOOP_READ_TOOLS = frozenset({"gmail_search", "gmail_read", "calendar_list", "calendar_free_busy", "drive_search", "drive_read"})
+
+
+def openai_schemas(read_only: bool = False) -> list[dict]:
     """Tool definitions in the Ollama/OpenAI function-calling shape, for the local model's tool loop.
 
     Docs/Sheets are left out: the local model handles those through harness.local_forms (Python validates the
     ids and values), and 30 tool schemas are too many for a 7B model to pick from reliably.
     """
     return [{"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["parameters"]}}
-            for t in TOOLS if t["name"] not in google_docs.TOOL_NAMES]
+            for t in TOOLS if t["name"] not in google_docs.TOOL_NAMES and (not read_only or t["name"] in LOCAL_LOOP_READ_TOOLS)]
 
 
 def mcp_tool_defs() -> list[dict]:

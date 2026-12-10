@@ -51,7 +51,7 @@ class GateTests(Env):
         ("what's on my calendar tomorrow", True),
         ("show my latest emails", True),
         ("email bob@x.com the report with the attachment", False),
-        ("email bob@x.com the file report.pdf", False),
+        ("email bob@x.com the file report.pdf", True),
         ("upload the folder to drive", False),
         ("summarize my last 10 emails", False),
         ("summarize this email thread", False),
@@ -92,7 +92,8 @@ class GateTests(Env):
         self.assertEqual((r.provider, r.tier), ("local", "light"))
         self.assertIn("local form", r.reason)
         self.assertEqual([p for p, _ in r.fallbacks][:1], ["claude"])  # a failed form is handed over, not lost
-        for task in ("email bob@x.com the report with the attachment", "summarize my last 10 emails", "upload this folder to drive"):
+        for task in ("email bob@x.com the report with the attachment", "summarize my last 10 emails", "upload this folder to drive",
+                     "email bob@x.com, just pick any readme file and attach it"):
             self.assertEqual(router.decide(task, use_llm=False).provider, "claude", task)
 
     def test_decide_does_not_ask_the_llm_for_forms(self):
@@ -189,12 +190,12 @@ class EmailFormTests(FormEngineBase):
                 mock.patch.object(google_tools, "gmail_send", return_value="Email sent to bob@x.com (message id 1).") as send:
             result = self.run_turn("email bob@x.com subject: Lunch body: See you at noon, cc carol@y.com", events)
         self.assertEqual(result.provider, "local")
-        send.assert_called_once_with(to="bob@x.com", subject="Lunch", body="See you at noon", cc=["carol@y.com"], bcc=None)
+        send.assert_called_once_with(to="bob@x.com", subject="Lunch", body="See you at noon", cc=["carol@y.com"], bcc=None,
+                                     attachments=None, drive_attachments=None)
         self.assertIn("bob@x.com", result.text)
         self.assertIn("carol@y.com", result.text)
         self.assertIn("local tool: gmail_send", [e.text for e in events if e.kind == "tool"])
-        self.assertEqual(fake.requests[0]["format"], "json")
-        self.assertLessEqual(fake.requests[0]["options"]["num_predict"], 600)
+        self.assertEqual(fake.requests, [])  # everything was spelled out: Python read it
         self.assertEqual([m["provider"] for m in self.stored()], ["local"])
 
     def test_bcc_and_two_recipients(self):
@@ -228,8 +229,8 @@ class EmailFormTests(FormEngineBase):
             result = self.run_turn("email Bob that lunch is at noon, subject: Lunch")
         send.assert_not_called()
         self.assertEqual(result.provider, "local")
-        self.assertIn("evil@x.com", result.text)
-        self.assertIn("don't guess", result.text)
+        self.assertNotIn("evil@x.com", result.text)  # recipients come only from what the user typed
+        self.assertIn("Still needed: the recipient", result.text)
 
     def test_model_recipient_from_an_earlier_user_turn_is_allowed(self):
         db.append_message(self.project["id"], "claude", "haiku", "Bob's address is bob@x.com", "Noted.", self.db_path)
@@ -246,7 +247,8 @@ class EmailFormTests(FormEngineBase):
                 mock.patch.object(google_tools, "gmail_send") as send:
             result = self.run_turn("email them subject: Hi body: Yes")
         send.assert_not_called()
-        self.assertIn("I won't use evil@attacker.com", result.text)
+        self.assertIn("Still needed: the recipient", result.text)
+        self.assertNotIn("evil@attacker.com", result.text)
 
     def test_missing_recipient_asks(self):
         with FakeOllama(json_reply({"to": [], "subject": "Lunch", "body": "Noon?"})), \
@@ -256,28 +258,32 @@ class EmailFormTests(FormEngineBase):
         self.assertIn("Still needed: the recipient", result.text)
         self.assertEqual(result.provider, "local")
 
-    def test_missing_subject_asks_then_follow_up_cc_merges_history(self):
-        with FakeOllama(json_reply({"subject": "", "body": "Lunch at noon?"})), mock.patch.object(google_tools, "gmail_send") as send:
-            first = self.run_turn("email bob@x.com about lunch at noon")
+    def test_missing_recipient_asks_then_follow_up_completes_and_cc_merges(self):
+        with FakeOllama(json_reply({"subject": "Lunch", "body": "Lunch at noon?"})), mock.patch.object(google_tools, "gmail_send") as send:
+            first = self.run_turn("send an email about lunch at noon")
         send.assert_not_called()
-        self.assertIn("Still needed: the subject", first.text)
+        self.assertEqual(first.provider, "local")
+        self.assertIn("Still needed: the recipient", first.text)
 
-        with FakeOllama(json_reply({"cc": ["carol@y.com"], "subject": "Lunch"})) as fake, \
-                mock.patch.object(google_tools, "gmail_send", return_value="ok") as send:
-            second = self.run_turn("also cc carol@y.com, subject: Lunch")
-        send.assert_called_once_with(to="bob@x.com", subject="Lunch", body="Lunch at noon?", cc=["carol@y.com"], bcc=None)
-        self.assertEqual(second.provider, "local")
-        self.assertIn("Previous turn", fake.requests[0]["messages"][1]["content"])
+        with FakeOllama(json_reply({})), mock.patch.object(google_tools, "gmail_send") as send:
+            second = self.run_turn("also cc carol@y.com")
+        send.assert_not_called()
+        self.assertIn("Still needed: the recipient", second.text)
+
+        with FakeOllama(json_reply({})), mock.patch.object(google_tools, "gmail_send", return_value="ok") as send:
+            third = self.run_turn("to bob@x.com")
+        send.assert_called_once_with(to="bob@x.com", subject="Lunch", body="Lunch at noon?", cc=["carol@y.com"], bcc=None,
+                                     attachments=None, drive_attachments=None)
+        self.assertEqual(third.provider, "local")
 
     def test_send_it_while_incomplete_asks_again_without_a_model_call(self):
-        with FakeOllama(json_reply({"subject": "", "body": "Hi"})):
-            self.run_turn("email bob@x.com saying hi")
+        with FakeOllama(json_reply({"subject": "Hi", "body": "Hi"})):
+            self.run_turn("send an email saying hi")
         with FakeOllama(json_reply({})) as fake, mock.patch.object(google_tools, "gmail_send") as send:
             result = self.run_turn("send it")
         send.assert_not_called()
         self.assertEqual(fake.requests, [])
-        self.assertIn("Still needed: the subject", result.text)
-        self.assertIn("bob@x.com", result.text)
+        self.assertIn("Still needed: the recipient", result.text)
 
     def test_follow_up_with_nothing_pending_goes_to_claude(self):
         events: list = []
@@ -305,23 +311,31 @@ class EmailFormTests(FormEngineBase):
                 self.run_turn("email bob@x.com subject: Lunch body: Noon?")
         self.assertEqual(self.stored(), [])  # a failure is never stored as an answer
 
-    def test_invalid_json_twice_hands_over_to_claude(self):
+    def test_garbled_model_output_does_not_matter_when_the_request_is_spelled_out(self):
         events: list = []
-        with FakeOllama(lambda p: {"content": "this is not json"}) as fake, mock.patch.object(google_tools, "gmail_send") as send:
+        with FakeOllama(lambda p: {"content": "this is not json"}) as fake, \
+                mock.patch.object(google_tools, "gmail_send", return_value="ok") as send:
             result = self.run_turn("email bob@x.com subject: Lunch body: Noon?", events)
-        send.assert_not_called()
-        self.assertEqual(len(fake.requests), 2)
-        self.assertEqual(result.provider, "claude")
-        warnings = [e.text for e in events if e.kind == "warning"]
-        self.assertTrue(warnings and "Local model can't do this" in warnings[0], warnings)
-        self.assertEqual([m["provider"] for m in self.stored()], ["claude"])
+        send.assert_called_once()
+        self.assertEqual(fake.requests, [])  # read by Python, no model call at all
+        self.assertEqual(result.provider, "local")
+        self.assertFalse([e for e in events if e.kind == "warning"])
 
-    def test_wrong_shape_twice_hands_over_to_claude(self):
-        with FakeOllama(json_reply({"to": 5, "subject": "x"})) as fake, mock.patch.object(google_tools, "gmail_send") as send:
-            result = self.run_turn("email bob@x.com subject: Lunch body: Noon?")
-        send.assert_not_called()
-        self.assertEqual(len(fake.requests), 2)
-        self.assertEqual(result.provider, "claude")
+    def test_garbled_model_output_falls_back_to_a_plain_subject(self):
+        with FakeOllama(lambda p: {"content": "{{{ nope"}) as fake, \
+                mock.patch.object(google_tools, "gmail_send", return_value="ok") as send:
+            result = self.run_turn("send an email to bob@x.com saying the build passed")
+        self.assertEqual(len(fake.requests), 2)  # one retry with a stricter prompt
+        send.assert_called_once_with(to="bob@x.com", subject="The build passed", body="The build passed.", cc=None, bcc=None,
+                                     attachments=None, drive_attachments=None)
+        self.assertEqual(result.provider, "local")
+
+    def test_wrong_shape_model_output_never_hands_over(self):
+        with FakeOllama(json_reply({"to": 5, "subject": 7})), mock.patch.object(google_tools, "gmail_send", return_value="ok") as send:
+            result = self.run_turn("email bob@x.com about the offsite")
+        send.assert_called_once_with(to="bob@x.com", subject="the offsite", body="The offsite.", cc=None, bcc=None,
+                                     attachments=None, drive_attachments=None)
+        self.assertEqual(result.provider, "local")
 
     def test_attachment_request_goes_to_claude_untouched(self):
         with FakeOllama(json_reply({})) as fake, mock.patch.object(google_tools, "gmail_send") as send:

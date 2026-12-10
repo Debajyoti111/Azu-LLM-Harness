@@ -27,7 +27,8 @@ _POLITE = r"(?:(?:please|pls|kindly)\s+)?(?:(?:can|could|would|will) you\s+(?:pl
 _QUESTION_START = re.compile(r"^\s*(?:how|what|why|where|which|who|is|are|does|do|did|should)\b", re.I)
 _DRAFT = re.compile(r"^\s*" + _POLITE + r"draft\b|\bdraft\b.*\b(?:e-?mail|mail|message|note)\b|\bcreate a draft\b", re.I)
 _SEND = re.compile(
-    r"^\s*" + _POLITE + r"(?:e-?mail|mail|shoot)\b|\bsend (?:an? |the |a quick |a short )?(?:e-?mail|mail|message|note)\b", re.I
+    r"^\s*" + _POLITE + r"(?:e-?mail|mail|shoot|drop)\b|\b(?:write|compose|shoot|drop)\s+(?:an?\s+|the\s+|a quick\s+|a short\s+)?"
+    r"(?:e-?mail|mail|note|message|line)\b(?=.*(?:@|\bme\b|\bmyself\b|\bmy\s+(?:e-?mail|address|gmail|inbox)))|\bsend (?:an? |the |a quick |a short )?(?:e-?mail|mail|message|note)\b", re.I
 )
 _SEND_VERB = re.compile(r"^\s*" + _POLITE + r"send\b", re.I)
 _MAILISH = re.compile(r"\b(?:e-?mail|mail|message|note)\b", re.I)
@@ -49,9 +50,12 @@ _SEND_IT = re.compile(
 _SEND_ANYWHERE = re.compile(r"\b(?:send|resend|re-send|forward)\b.{0,40}\b(?:e-?mail|mail|message)\b", re.I)
 # The request points at an email from earlier in the chat ("the same email", "send it again"): only Claude can
 # rebuild it (it may carry attachments the form cannot see), so this is handed over with that reason.
+_ATTACH_SENTENCE = re.compile(r"(?im)^.*\battach\w*\b.*$")
 _EARLIER_EMAIL = re.compile(r"\b(?:same|again|previous|earlier|last)\b", re.I)
-_FOLLOWUP_FIELD = re.compile(r"\b(?:cc|bcc|subject|body)\b", re.I)
-_BARE_ADDRESS = re.compile(r"^\s*" + EMAIL_RE.pattern + r"\s*\.?\s*$")
+_FOLLOWUP_FIELD = re.compile(r"\b(?:cc|bcc|subject|body|attach\w*)\b", re.I)
+_BARE_ADDRESS = re.compile(
+    r"^\s*(?:(?:and\s+)?(?:send\s+(?:it\s+)?)?to\s+|it'?s\s+|address\s*:?\s*)?" + EMAIL_RE.pattern
+    + r"(?:\s*(?:,|and)\s*" + EMAIL_RE.pattern + r")*\s*\.?\s*$", re.I)
 
 # Anything here means more than a plain send/draft/block/free-busy: Claude does it.
 _FILE_EXT = r"(?:pdf|docx?|xlsx?|pptx?|csv|txt|zip|png|jpe?g|gif|py|md|json|html?)"
@@ -66,6 +70,32 @@ FORM_CLAUDE_ONLY = re.compile(
 )
 # Reads the local tool loop can answer, but not long-text jobs.
 READ_CLAUDE_ONLY = re.compile(r"\b(?:summar\w+|threads?|then|after that|afterwards|step[- ]by[- ]step|plan)\b", re.I)
+
+# Attachments the user NAMED are resolved by Python (harness.local_forms.resolve_attachments). Choosing, making or
+# changing the file first needs judgment, so Claude does it.
+ATTACH_JUDGMENT = re.compile(
+    r"\b(?:pick|choose|select|any|some|whichever|whatever|suitable|relevant|appropriate|best|right|correct|latest|newest|"
+    r"recent|generate|create|write|make|summar\w+|convert|export|compress|edit|update|screenshot)\b",
+    re.I,
+)
+_ATTACH_TOKENS = re.compile(
+    r"https?://(?:docs|drive)\.google\.com/\S+|\b[A-Za-z]:\\[^\s,;\"']*|(?<![\w@])[\w.\-]+\.[A-Za-z0-9]{1,6}\b|"
+    r"\b(?:attach\w*|files?|folders?|director(?:y|ies)|the|my|and)\b",
+    re.I,
+)
+
+# A concrete attachment: a file name with an extension, a path, a quoted name, "<name> folder" or a Drive link.
+_NAMED_ATTACHMENT = re.compile(
+    r"(?<![\w@])[\w.\-]+\.[A-Za-z0-9]{1,6}\b|\b[A-Za-z]:\\|[\"“'`][^\"”'`\n]{1,120}[\"”'`]|\b[\w.\-]+ (?:folder|directory)\b|"
+    r"https?://(?:docs|drive)\.google\.com/",
+    re.I,
+)
+
+def _named_files(task: str) -> list[str]:
+    from harness import email_parse
+
+    return email_parse.attachment_names(task)
+
 
 INTENTS = ("send_email", "draft_email", "block_time", "free_busy", "email_followup",
            "docs_create", "docs_append", "docs_replace", "docs_read", "sheets_create", "sheets_append", "sheets_update", "sheets_read")
@@ -93,17 +123,34 @@ def classify(task: str, pending: dict | None = None) -> tuple[str | None, str]:
     intent = _raw_intent(task)
     if intent is None and pending and (
         _SEND_IT.match(task) or _FOLLOWUP_FIELD.search(task) or _BARE_ADDRESS.match(task)
+        # the answer to "Still needed: the subject / the message text"
+        or (pending.get("needed", "").startswith(("the subject", "the message")) and len(task) <= 600
+            and not FORM_CLAUDE_ONLY.search(task))
     ):
         intent = "email_followup"
     if intent is None:
         from harness import local_docs  # Google Docs / Sheets forms (their own Claude-only rules: links are fine there)
 
         return local_docs.classify(task)
-    hit = FORM_CLAUDE_ONLY.search(EMAIL_RE.sub(" ", task))
+    checked = EMAIL_RE.sub(" ", task)
+    if intent in ("send_email", "draft_email", "email_followup"):
+        # The user's own subject/message text is content to send, not an instruction ("Subject: Weekly update").
+        from harness import email_parse
+
+        for value in (email_parse.subject_of(task), email_parse.body_of(task)):
+            if value and len(value) >= 2:
+                checked = checked.replace(value.rstrip("."), " ")
+        checked = re.sub(r"[\"“][^\"”\n]*[\"”]", " ", checked)
+    if intent in ("send_email", "draft_email", "email_followup") and (re.search(r"\battach(?!ed)", task, re.I) or _named_files(task)):
+        judgment = ATTACH_JUDGMENT.search(checked)
+        if judgment:
+            return None, f"needs Claude (choosing the attachment: {judgment.group(0).lower()})"
+        if not _NAMED_ATTACHMENT.search(task) and not _named_files(task):
+            return None, "needs Claude (it doesn't name the file to attach)"
+        checked = _ATTACH_TOKENS.sub(" ", checked)
+    hit = FORM_CLAUDE_ONLY.search(checked)
     if hit:
         return None, f"needs Claude ({hit.group(0).strip().lower()[:30]})"
-    if intent != "email_followup" and _EARLIER_EMAIL.search(task) and intent in ("send_email", "draft_email"):
-        return None, "needs Claude (it refers to an earlier email)"
     return intent, ""
 
 
@@ -156,9 +203,15 @@ def parse_pending(entries: list[tuple[str, str]]) -> dict | None:
     for key, label in (("to", "To"), ("cc", "Cc"), ("bcc", "Bcc")):
         m = re.search(rf"(?m)^{label}: (.*)$", head)
         fields[key] = EMAIL_RE.findall(m.group(1)) if m else []
+    m = re.search(r"(?m)^Attachments: (.*)$", head)
+    items = [x.strip() for x in m.group(1).split(" | ") if x.strip()] if m else []
+    fields["attachments"] = [x for x in items if not x.startswith("drive:")]
+    fields["drive"] = [x[6:] for x in items if x.startswith("drive:")]
     m = re.search(r"(?m)^Subject: (.*)$", head)
     fields["subject"] = m.group(1).strip() if m else ""
     fields["body"] = body.strip()
+    needed = reply.rsplit("\nStill needed:", 1)
+    fields["needed"] = needed[1].strip() if len(needed) > 1 else ""
     return fields
 
 
@@ -384,10 +437,11 @@ def resolve_window(text: str, now: datetime) -> tuple[datetime, datetime] | None
 
 EMAIL_PROMPT = (
     "Extract the email fields from the user's CURRENT request. Reply ONLY with JSON: "
-    '{"to": [], "cc": [], "bcc": [], "subject": "", "body": ""}. Rules: copy email addresses exactly as the user wrote them; '
+    '{"to": [], "cc": [], "bcc": [], "subject": "", "body": "", "attachments": []}. Rules: copy email addresses exactly as the user wrote them; '
     "never invent addresses; use \"\" or [] for anything the user did not give; the subject must come from the user "
     "(else \"\"); the body is the message text in the user's own words, lightly tidied, no placeholders, no signature, "
-    "nothing invented. The previous turn is context only, for follow-ups."
+    "nothing invented. attachments lists the file or folder names/paths the user asked to attach, copied exactly "
+    "(e.g. \"README.md\", \"docs\"), else []. The previous turn is context only, for follow-ups."
 )
 BLOCK_PROMPT = (
     "Extract a calendar block from the user's CURRENT request. Reply ONLY with JSON: "
@@ -454,10 +508,16 @@ def extract_email(task: str, entries: list[tuple[str, str]]) -> dict:
     """Validated model output: {to, cc, bcc, subject, body}."""
 
     def validate(data: dict) -> dict:
+        names = data.get("attachments")
+        if isinstance(names, str):
+            names = [n for n in re.split(r"[,;]", names) if n.strip()]
+        if names not in (None, []) and not (isinstance(names, list) and all(isinstance(n, str) for n in names)):
+            raise FormError("attachments is not a list of names")
         return {"to": _str_list(data.get("to")), "cc": _str_list(data.get("cc")), "bcc": _str_list(data.get("bcc")),
-                "subject": _str(data.get("subject")), "body": _str(data.get("body"))}
+                "subject": _str(data.get("subject")), "body": _str(data.get("body")),
+                "attachments": [n.strip().strip("\"'`") for n in names or [] if n.strip()]}
 
-    return _model_json(EMAIL_PROMPT, task, entries, ("to", "cc", "bcc", "subject", "body"), 500, validate)
+    return _model_json(EMAIL_PROMPT, task, entries, ("to", "cc", "bcc", "subject", "body", "attachments"), 500, validate)
 
 
 # ---------------------------------------------------------------------------
@@ -490,8 +550,9 @@ def _request_recipients(task: str) -> tuple[list[str], list[str], list[str]]:
 
 
 def _fields_block(f: dict, header: str, needed: str) -> str:
+    files = " | ".join(f.get("attachments", []) + [f"drive:{d}" for d in f.get("drive", [])])
     return (f"{header}\nTo: {', '.join(f['to'])}\nCc: {', '.join(f['cc'])}\nBcc: {', '.join(f['bcc'])}\n"
-            f"Subject: {f['subject']}\nBody: {f['body']}\nStill needed: {needed}")
+            f"Attachments: {files}\nSubject: {f['subject']}\nBody: {f['body']}\nStill needed: {needed}")
 
 
 def _addr_summary(f: dict) -> str:
@@ -499,46 +560,195 @@ def _addr_summary(f: dict) -> str:
     return f"{', '.join(f['to'])}{extra}"
 
 
-def _email_flow(task: str, entries: list[tuple[str, str]], intent: str, emit: Callable[[str], None], stop) -> str:
+class AttachmentQuestion(Exception):
+    """A short question or refusal about an attachment name (nothing was sent)."""
+
+
+_SEARCH_LIMIT = 5000  # directory entries examined per name, so a huge tree cannot stall the bot
+
+
+def _find_by_name(name: str, base: Path, max_depth: int) -> list[Path]:
+    """Files/folders under base whose name equals `name` (case-insensitive), skipping junk and secret folders."""
+    want, found, seen = name.lower(), [], 0
+    stack = [(base, 0)]
+    while stack and seen < _SEARCH_LIMIT and len(found) < 10:
+        folder, depth = stack.pop()
+        try:
+            children = sorted(folder.iterdir(), key=lambda c: c.name.lower())
+        except OSError:
+            continue
+        for child in children:
+            seen += 1
+            low = child.name.lower()
+            if low in google_tools.JUNK_DIRS or low in google_tools.SECRET_DIRS or google_tools._is_link(child):
+                continue
+            if low == want:
+                found.append(child)
+            if child.is_dir() and depth < max_depth:
+                stack.append((child, depth + 1))
+    return found
+
+
+def resolve_attachments(names: list[str], project_dir: Path | None) -> list[str]:
+    """Absolute paths for the names the user gave. Raises AttachmentQuestion when one is missing, ambiguous or secret.
+
+    Order: an absolute path as written; NAME relative to the project folder, then to the projects root; then a
+    search by exact name in the project folder (4 levels) and the projects root (2 levels). Several hits are
+    never guessed between. Secret files are refused here; the Gmail tool checks every path again (and asks in
+    the same Allow prompt for anything outside the projects root).
+    """
+    from harness import config
+
+    root = Path(config.PROJECTS_ROOT)
+    base = Path(project_dir) if project_dir else root
+    where = base.name or str(base)
+    out: list[str] = []
+    for raw in names:
+        name = raw.strip().strip("\"'`").rstrip(".,;")
+        if not name:
+            continue
+        given = Path(name)
+        if given.is_absolute():
+            hits = [given] if given.exists() else []
+        else:
+            hits = [c for c in (base / given, root / given) if c.exists()][:1]
+            if not hits and len(given.parts) == 1:
+                hits = _find_by_name(name, base, 4)
+                if not hits and base != root:
+                    hits = [h for h in _find_by_name(name, root, 2) if h not in hits]
+        if not hits:
+            raise AttachmentQuestion(f"I couldn't find {name} in {where}. Give its full path, e.g. E:\\folder\\{name}.")
+        if len(hits) > 1:
+            listed = "\n".join(f"- {h}" for h in hits[:6])
+            raise AttachmentQuestion(f"Several files match {name}. Which one should I attach? Reply with its full path:\n{listed}")
+        path = hits[0].resolve()
+        why = google_tools._secret_reason(path)
+        if why:
+            raise AttachmentQuestion(f"I won't attach {path.name}: {why}.")
+        if str(path) not in out:
+            out.append(str(path))
+    return out
+
+
+def _drive_ids(task: str) -> list[str]:
+    ids = re.findall(r"https?://(?:drive|docs)\.google\.com/(?:file|document|spreadsheets|presentation)/(?:u/\d+/)?d/([A-Za-z0-9_\-]{10,200})", task)
+    ids += re.findall(r"https?://drive\.google\.com/open\?id=([A-Za-z0-9_\-]{10,200})", task)
+    return list(dict.fromkeys(ids))
+
+
+def _attachment_names(model_names: list[str], task: str) -> list[str]:
+    """Names the model picked out, kept only when the user actually wrote them."""
+    low = task.lower()
+    return [n for n in model_names if n.lower() in low and not n.lower().startswith(("http://", "https://"))]
+
+
+def _chat_json(messages: list[dict], fmt: str, num_predict: int) -> str:
+    return str(_ollama_chat(messages, fmt=fmt, num_predict=num_predict).get("content", ""))
+
+
+_LABELS = re.compile(r"\b(?:subject|body|message|text|content)\s*[:=]", re.I)
+
+
+def read_email(task: str, entries: list[tuple[str, str]], pending: dict | None = None) -> dict:
+    """Python-first fields for an email request. The model only writes a missing subject/body (compose), and is asked
+    for the whole form only when the rules found no text at all; any model failure falls back, never raises."""
+    from harness import email_parse
+
+    me = google_tools.account_email() if email_parse._SELF_TO.search(task) or email_parse._SELF_CC.search(task) else None
+    parsed = email_parse.parse(task, me)
+    fields = {"to": parsed["to"], "cc": parsed["cc"], "bcc": parsed["bcc"], "subject": parsed["subject"],
+              "body": parsed["body"], "attachments": parsed["attachments"], "topic": parsed["topic"],
+              "self_unknown": parsed["self"] and not me, "me": me}
+    if not fields["to"] and not pending:
+        found = email_parse.known_address(task, [u for u, _ in entries])
+        if found:
+            fields["to"] = [found]
+    # A reply to "Still needed: the subject / the message text" is that field, even without "subject:" / "body:".
+    needed = (pending or {}).get("needed", "")
+    if pending and pending.get("kind") == "needs" and not _LABELS.search(task) and not EMAIL_RE.search(task) \
+            and not _SEND_IT.match(task) and not re.search(r"\b(?:also|attach\w*|cc|bcc)\b", task, re.I):
+        if needed.startswith("the subject"):
+            fields["subject"] = task.strip()[:200]
+        elif needed.startswith("the message"):
+            fields["body"] = task.strip()
+    if not (fields["subject"] or fields["body"] or fields["topic"]) and not pending:
+        try:  # no rule matched any text: let the model pick it out once (never the recipients)
+            model = extract_email(task, entries)
+            fields["subject"], fields["body"] = model["subject"], model["body"]
+        except Exception:  # noqa: BLE001 - model down or garbled: ask for the missing text instead
+            pass
+    if fields["body"] or fields["topic"]:
+        fields.update(email_parse.compose(task, fields, chat=_chat_json))
+    return fields
+
+
+def _email_flow(task: str, entries: list[tuple[str, str]], intent: str, emit: Callable[[str], None], stop,
+                project_dir: Path | None = None) -> str:
     pending = parse_pending(entries)
     verb = "draft" if intent == "draft_email" else "send"
-    prior = {"to": [], "cc": [], "bcc": [], "subject": "", "body": ""}
+    prior = {"to": [], "cc": [], "bcc": [], "subject": "", "body": "", "attachments": [], "drive": []}
 
     if intent == "email_followup":
         if pending is None:
-            raise LocalModelError("a follow-up with nothing pending")
+            return "There's no email in progress here. Tell me who to send it to and what it should say."
         if pending["kind"] == "drafted":
             if _SEND_IT.match(task):
                 return _call_send_draft(pending["draft_id"], emit, stop)
             return "That draft is already saved, so I can't change it here. Tell me the full email to send, or edit it in Gmail."
         verb = pending["mode"]
-        prior = {k: pending[k] for k in prior}
+        prior = {k: pending.get(k, [] if k in ("attachments", "drive") else "") for k in prior}
         if _SEND_IT.match(task):
             fields = dict(prior)
-            model = {"to": [], "cc": [], "bcc": [], "subject": "", "body": ""}
+            model = {"to": [], "cc": [], "bcc": [], "subject": "", "body": "", "attachments": []}
         else:
-            model = extract_email(task, entries)
+            model = read_email(task, entries, pending)
     else:
-        model = extract_email(task, entries)
+        source = task
+        if _EARLIER_EMAIL.search(task) and not EMAIL_RE.search(task):
+            # "send the same email again": the latest earlier email request the USER typed here (never an agent's text)
+            earlier = next((u for u, _ in reversed(entries) if EMAIL_RE.search(u) and _raw_intent(u) in ("send_email", "draft_email")), None)
+            if earlier is None:
+                return "I can't find an earlier email you typed in this project. Tell me who to send it to and what it should say."
+            judgment = re.search(r"attach", earlier, re.I) and ATTACH_JUDGMENT.search(earlier)
+            if judgment:
+                fields = read_email(_ATTACH_SENTENCE.sub(" ", earlier), entries)
+                fields["attachments"] = []
+                return _fields_block({**fields, "drive": []}, NEEDS_SEND if verb == "send" else NEEDS_DRAFT,
+                                     "which file to attach (give its name, e.g. README.md), or say \"send it\" without one")
+            source = earlier
+        model = read_email(source, entries)
+        task = source
+    if model.get("self_unknown"):
+        return "I couldn't look up your Gmail address to send it to yourself. Please type the address."
 
-    req_to, req_cc, req_bcc = _request_recipients(task)
     # Addresses may come only from what the USER wrote (this message or earlier user turns) or from the
     # pending draft block this code wrote itself. Assistant replies can quote untrusted mail, so an address
     # that only appears there (e.g. inside an email the agent read) is never used.
     user_text = task + "\n" + "\n".join(u for u, _ in entries)
     allowed = {a.lower() for a in EMAIL_RE.findall(user_text)}
     allowed |= {a.lower() for key in ("to", "cc", "bcc") for a in prior[key]}
-    if EMAIL_RE.search(task):
-        new_to, new_cc, new_bcc = req_to, req_cc, req_bcc
-    else:
-        new_to, new_cc, new_bcc = model["to"], model["cc"], model["bcc"]  # must still be found in the text below
+    if model.get("me"):
+        allowed.add(model["me"].lower())  # "myself": the signed-in address counts as typed by the user
+    new_to, new_cc, new_bcc = model["to"], model["cc"], model["bcc"]  # Python-parsed from the user's text
     if intent == "email_followup" and not _SEND_IT.match(task):
         also = re.search(r"\b(?:also|add|and)\b", task, re.I)
         to = _dedupe(prior["to"] + new_to) if also or not new_to else new_to
         fields = {"to": to, "cc": _dedupe(prior["cc"] + new_cc), "bcc": _dedupe(prior["bcc"] + new_bcc),
-                  "subject": model["subject"] or prior["subject"], "body": model["body"] or prior["body"]}
+                  "subject": model["subject"] or prior["subject"], "body": model["body"] or prior["body"],
+                  "attachments": list(prior["attachments"]), "drive": list(prior["drive"])}
     elif intent != "email_followup":
-        fields = {"to": new_to, "cc": new_cc, "bcc": new_bcc, "subject": model["subject"], "body": model["body"]}
+        fields = {"to": new_to, "cc": new_cc, "bcc": new_bcc, "subject": model["subject"], "body": model["body"],
+                  "attachments": [], "drive": []}
+
+    if not _SEND_IT.match(task):
+        names = list(model.get("attachments", []))
+        if re.search(r"\battach(?!ed)", task, re.I) and not names and not _drive_ids(task):
+            return "Which file should I attach? Give its name or full path, e.g. attach README.md."
+        try:
+            fields["attachments"] = _dedupe(fields["attachments"] + resolve_attachments(names, project_dir))
+        except AttachmentQuestion as exc:
+            return str(exc)
+        fields["drive"] = _dedupe(fields["drive"] + _drive_ids(task))
 
     for key in ("to", "cc", "bcc"):
         for addr in fields[key]:
@@ -558,7 +768,8 @@ def _email_flow(task: str, entries: list[tuple[str, str]], intent: str, emit: Ca
     if stop is not None and stop.is_set():
         raise RuntimeError("job was cancelled")
     args = {"to": ", ".join(fields["to"]), "subject": fields["subject"], "body": fields["body"],
-            "cc": fields["cc"] or None, "bcc": fields["bcc"] or None}
+            "cc": fields["cc"] or None, "bcc": fields["bcc"] or None,
+            "attachments": fields["attachments"] or None, "drive_attachments": fields["drive"] or None}
     name = "gmail_draft" if verb == "draft" else "gmail_send"
     emit(name)
     try:
@@ -568,9 +779,14 @@ def _email_flow(task: str, entries: list[tuple[str, str]], intent: str, emit: Ca
     if verb == "draft":
         draft_id = re.search(r"\(id ([\w\-]+)\)", str(result))
         head = f"Draft saved (id {draft_id.group(1)})" if draft_id else "Draft saved"
-        return f"{head} for {_addr_summary(fields)}, subject \"{fields['subject']}\". Not sent; say 'send it' to send it." if draft_id \
-            else f"{head} for {_addr_summary(fields)}, subject \"{fields['subject']}\". It was not sent."
-    return f"Sent to {_addr_summary(fields)}, subject \"{fields['subject']}\"."
+        return f"{head} for {_addr_summary(fields)}, subject \"{fields['subject']}\"{_files_note(fields)}. Not sent; say 'send it' to send it." if draft_id \
+            else f"{head} for {_addr_summary(fields)}, subject \"{fields['subject']}\"{_files_note(fields)}. It was not sent."
+    return f"Sent to {_addr_summary(fields)}, subject \"{fields['subject']}\"{_files_note(fields)}."
+
+
+def _files_note(fields: dict) -> str:
+    names = [Path(p).name for p in fields.get("attachments", [])] + [f"Drive file {d}" for d in fields.get("drive", [])]
+    return f", with {', '.join(names)}" if names else ""
 
 
 def _failure(what: str, exc: Exception) -> str:
@@ -602,11 +818,31 @@ def _fmt_range(start: datetime, end: datetime) -> str:
     return f"{start:%a %Y-%m-%d %H:%M} to {end:%a %Y-%m-%d %H:%M}"
 
 
+_BLOCK_TITLE = re.compile(
+    r"[\"“]([^\"”\n]{1,80})[\"”]|\b(?:called|titled|named|labelled|labeled|as)\s+([A-Za-z][\w '&-]{1,60}?)\s*(?=$|[.,;]|\s+(?:on|at|from|tomorrow|today|for\s+\d))|"
+    r"\bfor\s+(?!\d|an?\s+hour|half|the\s+(?:whole|entire)\s+day|the\s+day|all\s+day|\w+\s+(?:hours?|minutes?|mins?)\b)([A-Za-z][\w '&-]{1,60}?)\s*(?=$|[.,;]|\s+(?:on|at|from|tomorrow|today|this|next)\b)",
+    re.I)
+
+
+def _block_title(task: str) -> str:
+    m = _BLOCK_TITLE.search(re.sub(r"\b(?:on|in|to)\s+my\s+calendar\b", " ", task, flags=re.I))
+    if not m:
+        return ""
+    title = next(g for g in m.groups() if g).strip()
+    return "" if title.lower() in ("me", "it", "this", "that", "my calendar", "calendar") else title[:1].upper() + title[1:]
+
+
 def _block_flow(task: str, entries: list[tuple[str, str]], emit: Callable[[str], None], stop) -> str:
     zone, tzname = _zone()
     now = _now(zone)
-    hints = _model_json(BLOCK_PROMPT, task, entries, ("title", "start_text", "end_text", "duration_text", "all_day", "description"), 250)
     resolved = resolve_block(task, now)
+    title_py = _block_title(task)
+    hints: dict = {}
+    if resolved is None or not title_py:  # the model only helps with what the rules could not read; never required
+        try:
+            hints = _model_json(BLOCK_PROMPT, task, entries, ("title", "start_text", "end_text", "duration_text", "all_day", "description"), 250)
+        except Exception:  # noqa: BLE001 - the rules above decide; the model is optional
+            hints = {}
     if resolved is None and re.search(r"\d|noon|midnight|midday|all[- ]day", task, re.I):
         # The model's words are only a hint, parsed by the same Python rules, and only when the user gave some time words.
         try:
@@ -619,7 +855,7 @@ def _block_flow(task: str, entries: list[tuple[str, str]], emit: Callable[[str],
                 "Please say it in one message.")
     start, end, all_day = resolved
     try:
-        title = _str(hints.get("title")) or "Busy"
+        title = title_py or _str(hints.get("title")) or "Busy"
         description = _str(hints.get("description"))
     except FormError:
         title, description = "Busy", ""
@@ -645,7 +881,10 @@ def _free_busy_flow(task: str, entries: list[tuple[str, str]], emit: Callable[[s
     now = _now(zone)
     window = resolve_window(task, now)
     if window is None:
-        hints = _model_json(FREE_BUSY_PROMPT, task, entries, ("from_text", "to_text"), 150)
+        try:
+            hints = _model_json(FREE_BUSY_PROMPT, task, entries, ("from_text", "to_text"), 150)
+        except Exception:  # noqa: BLE001
+            hints = {}
         try:
             text = " ".join(_str(hints.get(k)) for k in ("from_text", "to_text"))
         except FormError:
@@ -668,7 +907,7 @@ def _free_busy_flow(task: str, entries: list[tuple[str, str]], emit: Callable[[s
 # ---------------------------------------------------------------------------
 
 
-def run_form(prompt: str, task: str, intent: str, emit: Callable[[str], None], stop=None) -> str:
+def run_form(prompt: str, task: str, intent: str, emit: Callable[[str], None], stop=None, project_dir: Path | None = None) -> str:
     """Run one form intent and return the short final reply. emit(tool_name) is called right before a Google call.
 
     Raises LocalModelError when the model's JSON is unusable twice, so the engine hands the task to Claude
@@ -676,7 +915,7 @@ def run_form(prompt: str, task: str, intent: str, emit: Callable[[str], None], s
     """
     entries = history_entries(prompt)
     if intent in ("send_email", "draft_email", "email_followup"):
-        return _email_flow(task, entries, intent, emit, stop)
+        return _email_flow(task, entries, intent, emit, stop, project_dir)
     if intent == "block_time":
         return _block_flow(task, entries, emit, stop)
     if intent == "free_busy":
@@ -684,5 +923,5 @@ def run_form(prompt: str, task: str, intent: str, emit: Callable[[str], None], s
     from harness import local_docs
 
     if intent in local_docs.DOC_INTENTS:
-        return local_docs.run(task, entries, intent, emit, stop)
+        return local_docs.run(task, entries, intent, emit, stop, project_dir)
     raise LocalModelError(f"unknown form intent {intent}")

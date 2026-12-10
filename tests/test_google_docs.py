@@ -386,7 +386,8 @@ class LocalFormTests(DocsBase):
         self.assertIn("Updated 1 cell", result.text)
         with FakeOllama(json_reply({"range": "B2", "values": [[999]]})):
             result = self.run_turn(f"set B2 to 5 in {SHEET_URL}")
-        self.assertIn("isn't in your message", result.text)
+        self.assertIn("Updated 1 cell", result.text)  # Python read 5 from the message; the model's 999 is never used
+        self.assertNotIn(b"999", b"".join(w["raw"] for w in self.fake.sent("PUT", "B2")))
 
     def test_replace_and_denied(self):
         self.approve(False)
@@ -409,17 +410,20 @@ class LocalFormTests(DocsBase):
         events: list = []
         with FakeOllama(json_reply({"question": "what does it say about budgets?"})):
             result = self.run_turn(f"what does {DOC_URL} say about budgets?", events)
-        self.assertEqual(result.provider, "claude")
+        self.assertEqual(result.provider, "local")  # no surprise hand-over for Google tasks
+        self.assertIn('"use claude"', result.text)
+        self.assertFalse([e for e in events if e.kind == "warning"])
         with FakeOllama(lambda p: {"content": "not json"}):
             result = self.run_turn(f'append "x" to {DOC_URL}')
-        self.assertEqual(result.provider, "claude")
-        self.assertEqual(self.writes(), [])
+        self.assertEqual(result.provider, "local")
+        self.assertIn("Appended", result.text)  # Python read the quoted text; the model's garbage did not matter
 
     def test_several_formulas_hand_over(self):
         self.approve(True)
         with FakeOllama(json_reply({"rows": [["=A1+1", "=B1+1"]]})):
             result = self.run_turn(f"add a row =A1+1, =B1+1 to {SHEET_URL}")
-        self.assertEqual(result.provider, "claude")
+        self.assertEqual(result.provider, "local")
+        self.assertIn('"use claude"', result.text)
         self.assertEqual(self.writes(), [])
 
 
