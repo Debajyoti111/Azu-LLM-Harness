@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "PermissionRequest": [
+      {
+        "type": "command",
+        "command": "python \"E:\\Personal_Projects\\LLM Orchestrator\\critical_notify.py\" --claude-hook"
+      }
+    ]
+  }
+}
