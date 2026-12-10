@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Starts Ollama, OpenClaw Dashboard Gateway, and the Telegram Orchestrator Bridge.
+    Starts Ollama, OpenClaw Dashboard Gateway, and runs the Telegram Orchestrator Bridge in the foreground with live logs.
 #>
 $ErrorActionPreference = "Continue"
 
@@ -8,13 +8,13 @@ Write-Host "=== 1. Starting Ollama (GPU Offload) ===" -ForegroundColor Cyan
 $env:GGML_VK_VISIBLE_DEVICES = "0"
 try {
     Invoke-RestMethod "http://localhost:11434/api/tags" -TimeoutSec 2 | Out-Null
-    Write-Host "Ollama:            http://localhost:11434 (already running)" -ForegroundColor Green
+    Write-Host "Ollama:             http://localhost:11434 (already running)" -ForegroundColor Green
 } catch {
     $ollamaExe = Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe"
     if (Test-Path $ollamaExe) {
-        Start-Process -FilePath $ollamaExe -ArgumentList "serve" -WindowStyle Hidden
+        Start-Process -FilePath $ollamaExe -ArgumentList "serve" -WindowStyle Normal
         Start-Sleep -Seconds 3
-        Write-Host "Ollama:            http://localhost:11434 (started)" -ForegroundColor Green
+        Write-Host "Ollama:             http://localhost:11434 (started)" -ForegroundColor Green
     } else {
         Write-Warning "Ollama executable not found at $ollamaExe"
     }
@@ -25,9 +25,9 @@ $gwUp = Test-NetConnection -ComputerName 127.0.0.1 -Port 18789 -InformationLevel
 if (-not $gwUp) {
     $openclawEntry = Join-Path $env:APPDATA "npm\node_modules\openclaw\dist\index.js"
     if (Test-Path $openclawEntry) {
-        Start-Process -FilePath "node" -ArgumentList "`"$openclawEntry`"", "gateway", "run", "--port", "18789" -WindowStyle Hidden
+        Start-Process -FilePath "node" -ArgumentList "`"$openclawEntry`"", "gateway", "run", "--port", "18789" -WindowStyle Normal
     } else {
-        Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "openclaw gateway run --port 18789" -WindowStyle Hidden
+        Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "openclaw gateway run --port 18789" -WindowStyle Normal
     }
     for ($i = 0; $i -lt 15; $i++) {
         Start-Sleep -Seconds 1
@@ -43,7 +43,7 @@ if ($gwUp) {
     Write-Warning "OpenClaw Gateway did not bind to 127.0.0.1:18789 within 15s."
 }
 
-Write-Host "`n=== 3. Starting Telegram Orchestrator Bridge ===" -ForegroundColor Cyan
+Write-Host "`n=== 3. Running Telegram Orchestrator Bridge (Foreground Logs) ===" -ForegroundColor Cyan
 $bridgeScript = Join-Path $PSScriptRoot "telegram_bridge.py"
 $pythonExe = Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"
 if (-not (Test-Path $pythonExe)) {
@@ -53,9 +53,9 @@ if (-not (Test-Path $pythonExe)) {
 $existing = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -like "*telegram_bridge.py*" }
 if ($existing) {
-    Write-Host "Telegram Bridge:   running (pid $($existing.ProcessId))" -ForegroundColor Green
-} else {
-    $proc = Start-Process -FilePath $pythonExe -ArgumentList "`"$bridgeScript`"" -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru
-    Start-Sleep -Seconds 2
-    Write-Host "Telegram Bridge:   running (pid $($proc.Id))" -ForegroundColor Green
+    Write-Host "Stopping background bridge (pid $($existing.ProcessId)) to attach foreground logs..." -ForegroundColor Yellow
+    Stop-Process -Id $existing.ProcessId -Force -ErrorAction SilentlyContinue
 }
+
+Write-Host "Press Ctrl+C to stop the Telegram bridge.`n" -ForegroundColor DarkGray
+& $pythonExe -u "$bridgeScript"
