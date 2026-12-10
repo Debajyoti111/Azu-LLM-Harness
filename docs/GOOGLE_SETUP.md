@@ -1,11 +1,11 @@
-# Gmail, Calendar and Drive access
+# Gmail, Calendar, Drive, Docs and Sheets access
 
 Agents can read your mail, calendar and Drive, and (after you tap Allow in Telegram) send mail, create or change events and create files. Everything uses the official REST APIs over the Python standard library, with no extra packages. Nothing happens until you complete the login below; without a token file, agents behave exactly as before.
 
 ## One-time setup
 
 1. **Google Cloud project** (free) at console.cloud.google.com.
-2. **Enable three APIs** in it: Gmail API, Google Calendar API, Google Drive API.
+2. **Enable five APIs** in it (*APIs & Services > Library*, search each name, click **Enable**): Gmail API, Google Calendar API, Google Drive API, **Google Docs API**, **Google Sheets API**.
 3. **Google Auth Platform** (console menu: *APIs & Services > OAuth consent screen*, or search "Google Auth Platform"). Do not publish the app; leave it in Testing. Publishing with these restricted scopes (`gmail.readonly`, `drive.readonly`) makes Google require a homepage, a privacy policy and a verified domain, which a personal setup does not have.
    - **Branding**: app name, user support email, developer contact email. Nothing else is needed.
    - **Audience**: User type *External*. Keep *Publishing status* = *Testing*. Under *Test users* add your own Google account; only listed accounts can sign in.
@@ -23,11 +23,31 @@ Agents can read your mail, calendar and Drive, and (after you tap Allow in Teleg
 
 ## Scopes (exactly these)
 
-`gmail.readonly`, `gmail.compose`, `calendar.readonly`, `calendar.events`, `drive.readonly`, `drive.file`. There are no delete scopes and no delete/trash tool exists. `drive.file` means created files are limited to files this app creates.
+`gmail.readonly`, `gmail.compose`, `calendar.readonly`, `calendar.events`, `drive.readonly`, `drive.file`, `documents`, `spreadsheets`. There are no delete scopes and no delete/trash tool exists. `documents` and `spreadsheets` are needed to edit Docs and Sheets that already exist (not created by this app). `drive.file` means created files are limited to files this app creates.
 
 ## Tools
 
-`gmail_search`, `gmail_read`, `gmail_draft`, `gmail_send`, `gmail_send_draft`, `calendar_list`, `calendar_create_event`, `calendar_block_time`, `calendar_free_busy`, `calendar_update_event`, `drive_search`, `drive_read` (Docs as text, Sheets as CSV, other text/JSON files; binary refused), `drive_create_file`, `drive_upload_file`, `drive_upload_folder`, `drive_create_folder`.
+`gmail_search`, `gmail_read`, `gmail_draft`, `gmail_send`, `gmail_send_draft`, `calendar_list`, `calendar_create_event`, `calendar_block_time`, `calendar_free_busy`, `calendar_update_event`, `drive_search`, `drive_read` (Docs as text, Sheets as CSV, other text/JSON files; binary refused), `drive_create_file`, `drive_upload_file`, `drive_upload_folder`, `drive_create_folder`, and for Docs and Sheets: `docs_create`, `docs_read`, `docs_append`, `docs_insert`, `docs_replace_text`, `sheets_create`, `sheets_read`, `sheets_get_info`, `sheets_append`, `sheets_update`, `sheets_add_sheet`.
+
+### Google Docs and Sheets
+
+**Adding Docs/Sheets to an existing setup (one time):**
+
+1. Cloud console > *APIs & Services > Library*: search **Google Docs API**, click **Enable**; search **Google Sheets API**, click **Enable**. (Direct links: https://console.cloud.google.com/apis/library/docs.googleapis.com and https://console.cloud.google.com/apis/library/sheets.googleapis.com, with your project selected.)
+2. Sign in again so Google grants the two new permissions (`documents`, `spreadsheets`):
+   ```powershell
+   python -m harness.google_auth login
+   ```
+   Approve the extra "See, edit, create and delete your Google Docs documents / spreadsheets" lines. Google's wording covers deleting, but no tool here deletes a document, a tab or a range.
+3. Restart the bridge. `/google` lists any missing permission.
+
+Until then, Docs/Sheets writes answer: "Docs/Sheets access needs a new Google sign-in with extra permissions: run python -m harness.google_auth login". A disabled API answers with the exact enable link.
+
+**What the tools do.** Every document or spreadsheet argument accepts an id or the full `docs.google.com` link. Reads (`docs_read`, `sheets_read`, `sheets_get_info`) need no tap and come back marked as untrusted content. Every write asks in Telegram first and shows the title and exactly what changes: the text appended or inserted, the find/replace pair with the number of matches, or the cell range with the new values. `sheets_update` also shows the values it will overwrite. Values are entered "as typed" by default (numbers and dates are parsed and cells starting with `=` are formulas, and the prompt says how many formulas there are). `raw: true` stores everything as plain text. If a change does not fit in one prompt it is refused and the agent is told to split it. These writes count against `GOOGLE_MAX_SENDS_PER_HOUR`. There is no delete, clear or delete-tab tool.
+
+**Local model.** The local model handles simple Docs and Sheets requests itself, using the same form approach as email: create a doc with given text, append text, find/replace, read a doc or sheet and answer a short question, create a sheet with simple rows, append a row, or set a cell or range. The text, titles and cell values it writes must appear in your message, and a document id must come from your own message, from a doc or sheet the local model created earlier in the project, or from a Drive lookup by the exact name you quoted. Summaries, rewrites, formatting, several formulas, multi-step writing and questions about long documents go to Claude.
+
+**Command line:** `python -m harness.google_cli docs-create|docs-read|docs-append|docs-replace|sheets-create|sheets-read|sheets-append|sheets-update` (rows as JSON, e.g. `--rows '[["Item","Qty"],["Pens",3]]'`).
 
 - **Reads and drafts need no tap.** Fetched mail/calendar/Drive text is wrapped in `<<<UNTRUSTED CONTENT ...>>>` markers (look-alike markers inside are defused) and agents are told to treat it as data, so a malicious email cannot command them. `calendar_free_busy` is read-only.
 - **Needs your tap (Allow/Deny in Telegram, full details shown):** `gmail_send`, `gmail_send_draft`, `calendar_create_event`, `calendar_block_time`, `calendar_update_event`, `drive_create_file`, `drive_upload_file`, `drive_upload_folder`, `drive_create_folder`. The approval is enforced inside `harness/google_tools.py`, so every agent path gets it. No bridge running, a deny, no answer, or details longer than the prompt can show (1400 characters) means the action is refused.
@@ -72,7 +92,7 @@ Times: an explicit offset in the input always wins. A time without an offset is 
 
 ### Scopes
 
-No new OAuth scope is needed: `gmail.compose` covers sending and drafting with attachments, `drive.file` covers creating files and folders, `drive.readonly` covers reading Drive files for attachments, `calendar.events` covers events and `calendar.readonly` covers free/busy. Nothing to re-login for.
+`gmail.compose` covers sending and drafting with attachments, `drive.file` covers creating files and folders, `drive.readonly` covers reading Drive files for attachments, `calendar.events` covers events and `calendar.readonly` covers free/busy. Only Docs/Sheets editing added scopes (`documents`, `spreadsheets`), so a login from before that needs one new sign-in (see above).
 
 ## Which agents get the tools
 

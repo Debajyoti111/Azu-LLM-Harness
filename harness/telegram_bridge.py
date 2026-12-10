@@ -219,6 +219,9 @@ class Harness:
             await self.say(f"Google is **not connected**.\n{login_hint}")
             return
         scopes = ", ".join(google_auth.short_scope(s) for s in info["scopes"]) or "unknown"
+        missing = [google_auth.short_scope(s) for s in google_auth.SCOPES if info["scopes"] and s not in info["scopes"]]
+        if missing:
+            scopes += f"\n⚠️ Missing: {', '.join(missing)}. Sign in again on the PC to add them: `python -m harness.google_auth login`"
         try:  # network call: keep it off the event loop and short
             email = await asyncio.wait_for(asyncio.to_thread(google_tools.account_email), 8)
         except (asyncio.TimeoutError, Exception):  # noqa: BLE001 - status must never fail the command

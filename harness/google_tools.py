@@ -90,6 +90,11 @@ def _api(method: str, url: str, *, params: dict | None = None, body: object = No
             except (ValueError, OSError, AttributeError):
                 pass
             hint = ""
+            disabled = _disabled_api(detail)
+            if exc.code == 403 and disabled:
+                raise GoogleError(disabled) from None
+            if exc.code == 403 and "insufficient authentication scopes" in detail.lower():
+                raise GoogleError("This needs a new Google sign-in with extra permissions: run python -m harness.google_auth login") from None
             if exc.code == 401:
                 hint = f" {google_auth.RELOGIN_HINT}"
             elif exc.code == 403:
@@ -98,6 +103,22 @@ def _api(method: str, url: str, *, params: dict | None = None, body: object = No
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise GoogleError(f"Could not reach Google ({type(exc).__name__}).") from None
     raise GoogleError("Google rejected the access token.")  # pragma: no cover
+
+
+_API_NAMES = {"docs.googleapis.com": "Google Docs API", "sheets.googleapis.com": "Google Sheets API", "gmail.googleapis.com": "Gmail API",
+              "calendar-json.googleapis.com": "Google Calendar API", "drive.googleapis.com": "Google Drive API"}
+
+
+def _disabled_api(detail: str) -> str:
+    """Google's 'API has not been used in project N before or it is disabled' 403, as one short fix-it line."""
+    low = detail.lower()
+    if "has not been used in project" not in low and "is disabled" not in low and "service_disabled" not in low:
+        return ""
+    m = re.search(r"\b([a-z0-9\-]+\.googleapis\.com)\b", detail)
+    service = m.group(1) if m else ""
+    name = _API_NAMES.get(service, service or "this Google API")
+    link = f"https://console.cloud.google.com/apis/library/{service}" if service else "https://console.cloud.google.com/apis/library"
+    return f"The {name} is not enabled in your Google Cloud project. Enable it at {link}, wait a minute, then try again."
 
 
 def _json(method: str, url: str, **kw) -> dict:
@@ -471,7 +492,7 @@ def require_approval(title: str, detail: str) -> None:
     if len(detail) > critical_notify.MAX_REVIEWABLE_CHARS:
         raise GoogleError(
             f"Refused: the details are {len(detail)} characters, over the {critical_notify.MAX_REVIEWABLE_CHARS} the user can review "
-            "in one approval prompt. Shorten the body/content and try again."
+            "in one approval prompt. Shorten it or split it into several smaller calls."
         )
     decision = critical_notify.ask_user(title, detail, os.getcwd())
     if decision is None:
@@ -1257,13 +1278,21 @@ TOOLS: list[dict] = [
      "description": "Create an empty folder in Drive. The user must approve first.",
      "parameters": _obj({"name": _S, "parent_id": {**_S, "description": "Parent folder id (default: My Drive root)."}}, ["name"])},
 ]
+from harness import google_docs  # noqa: E402  (Docs/Sheets tools reuse the helpers above)
+
+TOOLS += google_docs.TOOLS
 TOOL_NAMES: list[str] = [t["name"] for t in TOOLS]
 _BY_NAME = {t["name"]: t for t in TOOLS}
 
 
 def openai_schemas() -> list[dict]:
-    """Tool definitions in the Ollama/OpenAI function-calling shape."""
-    return [{"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["parameters"]}} for t in TOOLS]
+    """Tool definitions in the Ollama/OpenAI function-calling shape, for the local model's tool loop.
+
+    Docs/Sheets are left out: the local model handles those through harness.local_forms (Python validates the
+    ids and values), and 30 tool schemas are too many for a 7B model to pick from reliably.
+    """
+    return [{"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["parameters"]}}
+            for t in TOOLS if t["name"] not in google_docs.TOOL_NAMES]
 
 
 def mcp_tool_defs() -> list[dict]:

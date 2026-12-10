@@ -15,7 +15,7 @@ See [docs/DESIGN.md](docs/DESIGN.md) for how it works and [docs/AUDIT.md](docs/A
 
 ## Gmail, Calendar and Drive (optional)
 
-After a one-time Google login (`python -m harness.google_auth login`, see [docs/GOOGLE_SETUP.md](docs/GOOGLE_SETUP.md)) the local model, Claude Code and Gemini can search and read mail, calendar and Drive. They can also attach files and folders to mail, upload files and folders to Drive, block calendar time and check free/busy. Sending mail, uploading and creating or changing events or files always asks you in Telegram first (secret files can never be attached or uploaded); there is no delete tool. `/google` shows the status.
+After a one-time Google login (`python -m harness.google_auth login`, see [docs/GOOGLE_SETUP.md](docs/GOOGLE_SETUP.md)) the local model, Claude Code and Gemini can search and read mail, calendar, Drive, Docs and Sheets, and create or edit Docs and Sheets. They can also attach files and folders to mail, upload files and folders to Drive, block calendar time and check free/busy. Sending mail, uploading and creating or changing events or files always asks you in Telegram first (secret files can never be attached or uploaded); there is no delete tool. `/google` shows the status.
 
 The local model handles the simple cases itself: sending or drafting an email (to/cc/bcc, subject, text), blocking calendar time, free/busy checks and plain reads. It fills a small form, Python validates it (recipients must appear in your message, times are resolved in your time zone) and the usual Telegram approval still shows exactly what will happen. Attachments, uploads, folders, Drive writes, summaries, multi-step requests and event updates/invites go to Claude. Details in [docs/SETUP.md](docs/SETUP.md#8-optional-google-gmail-calendar-drive).
 
@@ -50,6 +50,7 @@ Runtime state stays at the repo root: `.env`, `agents.json`, `harness.db` and `.
 - `harness/approvals.py` — Allow/Deny approval requests routed through the bridge.
 - `harness/critical_notify.py` — alerts plus the blocking Claude Code `PreToolUse` hook.
 - `harness/antigravity_worker.py` — one Antigravity (Gemini) turn in its own process.
+- `harness/google_docs.py` — Google Docs and Sheets tools (merged into the Google tool list); `harness/local_docs.py` — the local model's Docs/Sheets forms.
 - `harness/google_auth.py` — Google OAuth (PKCE, loopback), token storage; `python -m harness.google_auth login|status|logout`.
 - `harness/google_tools.py` — Gmail/Calendar/Drive tools with built-in approvals, rate limit and untrusted-content markers.
 - `harness/google_mcp.py` — stdio MCP server exposing those tools to Claude Code and Gemini.

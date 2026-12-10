@@ -34,6 +34,8 @@ SCOPES = [
     _P + "calendar.events",
     _P + "drive.readonly",
     _P + "drive.file",
+    _P + "documents",  # edit existing Google Docs (drive.file only covers files this app created)
+    _P + "spreadsheets",  # edit existing Google Sheets
 ]
 
 # Module attributes (not constants inside functions) so tests can point them at a fake server.

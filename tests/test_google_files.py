@@ -587,7 +587,9 @@ class NewToolExposureTests(GoogleTestBase):
         write = {t["name"] for t in google_tools.TOOLS if t["write"]}
         self.assertTrue({"drive_upload_file", "drive_upload_folder", "drive_create_folder", "calendar_block_time"} <= write)
         self.assertNotIn("calendar_free_busy", write)
-        self.assertEqual(len(google_auth.SCOPES), 6)
+        self.assertEqual([google_auth.short_scope(x) for x in google_auth.SCOPES],
+                         ["gmail.readonly", "gmail.compose", "calendar.readonly", "calendar.events", "drive.readonly", "drive.file",
+                          "documents", "spreadsheets"])  # no full-Drive or delete-capable scope
 
     def test_call_tool_rejects_unexpected_arguments(self):
         with self.assertRaises(GoogleError):

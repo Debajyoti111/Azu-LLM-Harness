@@ -170,11 +170,11 @@ Options: `--force <local|claude|antigravity|agent name>`, `--tier <light|standar
 
 Access control: the bridge only acts on messages from `TELEGRAM_CHAT_ID`, and also only from `TELEGRAM_USER_ID` when that is set (checked in `harness/telegram_bridge.py`). Set the user id, especially in a group.
 
-## 8. Optional: Google (Gmail, Calendar, Drive)
+## 8. Optional: Google (Gmail, Calendar, Drive, Docs, Sheets)
 
 Summary (full steps and screens in [GOOGLE_SETUP.md](GOOGLE_SETUP.md)):
 
-1. Create a Google Cloud project and enable the Gmail, Calendar and Drive APIs.
+1. Create a Google Cloud project and enable five APIs (*APIs & Services > Library*): Gmail API, Google Calendar API, Google Drive API, Google Docs API, Google Sheets API.
 2. Configure the consent screen: External, publishing status Testing, add your own account as a test user.
 3. Create an OAuth client of type Desktop app and save the JSON as `client_secret.json` in the repo root.
 4. Log in (opens your browser; click through "Google hasn't verified this app"):
@@ -186,9 +186,13 @@ Summary (full steps and screens in [GOOGLE_SETUP.md](GOOGLE_SETUP.md)):
 
 In Testing mode Google expires the login after 7 days; run the login command again when tools or `/google` tell you to.
 
+**Already signed in before Docs/Sheets were added?** Enable the Google Docs API and Google Sheets API (step 1), run `python -m harness.google_auth login` once more to grant the two new permissions, and restart the bridge. Details in [GOOGLE_SETUP.md](GOOGLE_SETUP.md#google-docs-and-sheets).
+
+**Docs and Sheets.** Agents can create docs and sheets, append, insert and find/replace text, append rows and set cells. Each write needs your Allow tap, and the prompt shows exactly what changes, including old cell values. Reads need no tap. The local model does the simple ones itself; it can only write text and values you typed. There is no delete tool.
+
 **What the local model (Ollama) does itself once Google is connected.** Simple email sends and drafts (to, cc, bcc, subject, text), calendar time blocks, free/busy checks and plain mail/calendar/Drive reads. For the writes the model only fills a small JSON form; Python picks the intent, checks that every recipient literally appears in your message or the chat (addresses are never guessed), resolves times like "tomorrow 3pm for 1 hour" or "2-4pm Friday" in `GOOGLE_TIMEZONE` (default Asia/Kolkata) and then calls the Google tool, which asks you in Telegram first. If something is missing (recipient, subject, text, a clear time) it asks one short question; follow-ups such as "subject: Lunch", "also cc carol@y.com" or "send it" continue the unfinished email. If the model's JSON is unusable twice, the request is handed to Claude before anything is sent. Claude handles everything else: attachments, uploads, folders, Drive writes, summaries and long threads, multi-step plans, event updates, invites and reschedules, code, files and commands. Without a Google login all Google requests go to Claude. Only addresses you typed (in this message or earlier messages of the project) can be used; an address that only appears in an agent's reply, such as inside an email it read, is refused.
 
-**Email from the shell.** `python -m harness.google_cli send|draft|block|free-busy|calendar-list` runs the same tools (JSON output; writes still need the Telegram tap, so the bridge must be running). `GOOGLE_MAX_RECIPIENTS` (default 20) caps To + Cc + Bcc per email.
+**Email from the shell.** `python -m harness.google_cli send|draft|block|free-busy|calendar-list|docs-create|docs-read|docs-append|docs-replace|sheets-create|sheets-read|sheets-append|sheets-update` runs the same tools (JSON output; writes still need the Telegram tap, so the bridge must be running). `GOOGLE_MAX_RECIPIENTS` (default 20) caps To + Cc + Bcc per email.
 
 **Web search (local model).** Simple web questions ("latest Python version", "weather in Pune today", "who is the CEO of X") are answered by the local model: it writes a short search query (emails, tokens and local paths are removed; your history is never sent), Python searches and reads the top 2-3 public pages, and the model answers in 2-4 sentences with the source URLs, using only those pages. Default provider is DuckDuckGo's HTML results (no key). Optional: `WEB_SEARCH_PROVIDER` = `duckduckgo`, `searxng` (`SEARXNG_URL`), `brave` (`BRAVE_API_KEY`) or `tavily` (`TAVILY_API_KEY`); configured providers are tried in turn when one fails, at most 3 searches per message. No results, a failed search, deep research, comparisons, or anything involving code, files or Google goes to Claude.
 

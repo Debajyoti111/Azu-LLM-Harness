@@ -258,6 +258,7 @@ def _can_fall_back(provider: str, error: Exception, touched: bool = False) -> bo
 READ_ONLY_LOCAL_TOOLS = frozenset({
     "list_dir", "read_file", "fetch_url", "web_search",
     "gmail_search", "gmail_read", "calendar_list", "calendar_free_busy", "drive_search", "drive_read",
+    "docs_read", "sheets_read", "sheets_get_info",
 })
 
 

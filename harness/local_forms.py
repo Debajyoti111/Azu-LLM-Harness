@@ -67,7 +67,8 @@ FORM_CLAUDE_ONLY = re.compile(
 # Reads the local tool loop can answer, but not long-text jobs.
 READ_CLAUDE_ONLY = re.compile(r"\b(?:summar\w+|threads?|then|after that|afterwards|step[- ]by[- ]step|plan)\b", re.I)
 
-INTENTS = ("send_email", "draft_email", "block_time", "free_busy", "email_followup")
+INTENTS = ("send_email", "draft_email", "block_time", "free_busy", "email_followup",
+           "docs_create", "docs_append", "docs_replace", "docs_read", "sheets_create", "sheets_append", "sheets_update", "sheets_read")
 
 
 def _raw_intent(task: str) -> str | None:
@@ -95,7 +96,9 @@ def classify(task: str, pending: dict | None = None) -> tuple[str | None, str]:
     ):
         intent = "email_followup"
     if intent is None:
-        return None, ""
+        from harness import local_docs  # Google Docs / Sheets forms (their own Claude-only rules: links are fine there)
+
+        return local_docs.classify(task)
     hit = FORM_CLAUDE_ONLY.search(EMAIL_RE.sub(" ", task))
     if hit:
         return None, f"needs Claude ({hit.group(0).strip().lower()[:30]})"
@@ -678,4 +681,8 @@ def run_form(prompt: str, task: str, intent: str, emit: Callable[[str], None], s
         return _block_flow(task, entries, emit, stop)
     if intent == "free_busy":
         return _free_busy_flow(task, entries, emit, stop)
+    from harness import local_docs
+
+    if intent in local_docs.DOC_INTENTS:
+        return local_docs.run(task, entries, intent, emit, stop)
     raise LocalModelError(f"unknown form intent {intent}")

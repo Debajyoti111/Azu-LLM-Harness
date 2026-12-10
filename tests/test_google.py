@@ -256,14 +256,15 @@ class AuthTests(GoogleTestBase):
 
     def test_status_and_logout(self):
         self.assertTrue(google_auth.is_configured())
-        self.assertEqual(len(google_auth.status()["scopes"]), 6)
+        self.assertEqual(len(google_auth.status()["scopes"]), len(google_auth.SCOPES))
         self.assertTrue(google_auth.logout())
         self.assertFalse(self.token_file.exists())
         self.assertFalse(google_auth.logout())
 
     def test_scopes_exact_and_no_delete(self):
         self.assertEqual([s.rsplit("/", 1)[1] for s in google_auth.SCOPES],
-                         ["gmail.readonly", "gmail.compose", "calendar.readonly", "calendar.events", "drive.readonly", "drive.file"])
+                         ["gmail.readonly", "gmail.compose", "calendar.readonly", "calendar.events", "drive.readonly", "drive.file",
+                          "documents", "spreadsheets"])
 
     def test_client_secret_missing_on_login(self):
         with self.assertRaises(google_auth.GoogleAuthError) as cm:
@@ -611,7 +612,9 @@ class RegistryTests(GoogleTestBase):
         for name in google_tools.TOOL_NAMES:
             for bad in ("delete", "trash", "remove"):
                 self.assertNotIn(bad, name)
-        self.assertEqual(len(google_tools.TOOL_NAMES), 16)
+        self.assertEqual(len(google_tools.TOOL_NAMES), 27)  # 16 Gmail/Calendar/Drive + 11 Docs/Sheets
+        for name in google_tools.TOOL_NAMES:
+            self.assertNotIn("clear", name)
 
     def test_call_tool_validates_args(self):
         with self.assertRaises(GoogleError):
@@ -685,7 +688,10 @@ class McpTests(GoogleTestBase):
 class WiringTests(GoogleTestBase):
     def test_local_tools_only_when_configured_and_relevant(self):
         names = lambda task: {t["function"]["name"] for t in local_tools.select_local_tools(task)}  # noqa: E731
-        self.assertTrue(set(google_tools.TOOL_NAMES) <= names("check my inbox for mail from Bob"))
+        from harness import google_docs
+        local_google = set(google_tools.TOOL_NAMES) - set(google_docs.TOOL_NAMES)  # Docs/Sheets go through local_forms
+        self.assertEqual(local_google & names("check my inbox for mail from Bob"), local_google)
+        self.assertFalse(names("check my inbox for mail from Bob") & set(google_docs.TOOL_NAMES))
         self.assertTrue("calendar_list" in names("what meetings do I have tomorrow?"))
         self.assertTrue("drive_read" in names("find the budget document"))
         self.assertFalse(names("explain python decorators") & set(google_tools.TOOL_NAMES))
