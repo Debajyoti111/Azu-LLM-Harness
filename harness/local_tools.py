@@ -233,6 +233,13 @@ def execute_local_tool(name: str, args: dict, project_dir: Path, allowed_root: P
                     lines.append(f"- {topic['Text']} ({topic.get('FirstURL', '')})")
             return "\n".join(lines)[:MAX_TEXT_CHARS] or "No instant results; use fetch_url on the official docs URL or escalate to Claude."
 
+        from harness import google_auth, google_tools
+
+        if name in google_tools.TOOL_NAMES:
+            if not google_auth.is_configured():
+                return f"Error: Google is not connected. {google_auth.RELOGIN_HINT}"
+            return google_tools.call_tool(name, args)  # approvals and rate limits are enforced inside
+
         return f"Error: unknown tool '{name}'"
     except Exception as exc:
         return f"Error: {exc}"
@@ -241,6 +248,9 @@ def execute_local_tool(name: str, args: dict, project_dir: Path, allowed_root: P
 # ---------------------------------------------------------------------------
 # Tool loop (moved here from orchestrator.py so the async workers can reuse it)
 # ---------------------------------------------------------------------------
+
+
+GOOGLE_TASK_PATTERN = re.compile(r"\b(mail|e-?mails?|gmail|inbox|calendar|schedule|meetings?|events?|drive|documents?|docs?)\b")
 
 
 def select_local_tools(task: str) -> list[dict]:
@@ -253,7 +263,13 @@ def select_local_tools(task: str) -> list[dict]:
         selected.update({"list_dir", "read_file"})
     if re.search(r"\b(edit|modify|update|write|create|save|fix|add|delete)\b.*\b(file|script|code|config|readme)\b", low):
         selected.update({"list_dir", "read_file", "write_file", "edit_file"})
-    return [t for t in TOOL_SCHEMAS if t["function"]["name"] in selected]
+    tools = [t for t in TOOL_SCHEMAS if t["function"]["name"] in selected]
+    if GOOGLE_TASK_PATTERN.search(low):
+        from harness import google_auth, google_tools
+
+        if google_auth.is_configured():
+            tools += google_tools.openai_schemas()
+    return tools
 
 
 def extract_tool_calls(msg: dict) -> list[tuple[str, dict]]:

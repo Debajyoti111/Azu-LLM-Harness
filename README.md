@@ -11,6 +11,10 @@ See [docs/DESIGN.md](docs/DESIGN.md) for how it works and [docs/AUDIT.md](docs/A
 2. `.\scripts\start-orchestrator.ps1` (starts Ollama and the bridge; add `-WithOpenClaw` only if OpenClaw uses a different bot).
 3. Message the bot: `fix the failing tests in E:\Personal_Projects\my-app`, `use opus review the auth design`, or just `build me a CLI that renames photos by date`. Send `/help` for commands.
 
+## Gmail, Calendar and Drive (optional)
+
+After a one-time Google login (`python -m harness.google_auth login`, see [docs/GOOGLE_SETUP.md](docs/GOOGLE_SETUP.md)) the local model, Claude Code and Gemini can search and read mail, calendar and Drive. Sending mail and creating or changing events or files always asks you in Telegram first; there is no delete tool. `/google` shows the status.
+
 ## Tests
 
 ```powershell
@@ -40,6 +44,9 @@ Runtime state stays at the repo root: `.env`, `agents.json`, `harness.db` and `.
 - `harness/approvals.py` — Allow/Deny approval requests routed through the bridge.
 - `harness/critical_notify.py` — alerts plus the blocking Claude Code `PreToolUse` hook.
 - `harness/antigravity_worker.py` — one Antigravity (Gemini) turn in its own process.
+- `harness/google_auth.py` — Google OAuth (PKCE, loopback), token storage; `python -m harness.google_auth login|status|logout`.
+- `harness/google_tools.py` — Gmail/Calendar/Drive tools with built-in approvals, rate limit and untrusted-content markers.
+- `harness/google_mcp.py` — stdio MCP server exposing those tools to Claude Code and Gemini.
 - `harness/local_tools.py` — the local model's tools (files, shell, web) and tool loop.
 - `harness/orchestrator.py` — command-line entry point; `orchestrator.py` at the root forwards to it.
 - `scripts/install.ps1` — Installs Claude Code, OpenClaw, Antigravity Python SDK, and pulls the local router model (`qwen2.5-coder:7b`).

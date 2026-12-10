@@ -21,6 +21,7 @@ if __package__ in (None, ""):
     sys.path[:] = [p for p in sys.path if p and str(Path(p).resolve()) != _HERE]
     sys.path.insert(0, _ROOT)
 
+from harness import google_auth
 from harness.critical_notify import MAX_REVIEWABLE_CHARS, ask_user, is_critical_action, outside_allowed_root
 
 
@@ -53,7 +54,17 @@ async def run(prompt: str, model_name: str) -> int:
             return types.HookResult(allow=True)
         return types.HookResult(allow=False, message=f"Blocked critical action ({reason}); the user did not approve it.")
 
-    config = LocalAgentConfig(model=model_name, capabilities=CapabilitiesConfig(), hooks=[critical_guard_hook])
+    extra: dict = {}
+    if google_auth.is_configured():
+        # The SDK runs MCP servers over stdio (types.McpStdioServer). Approvals are enforced inside
+        # google_tools, and the bridge address is passed explicitly in case the SDK filters the env.
+        from google.antigravity.types import McpStdioServer
+
+        env = {k: os.environ[k] for k in ("HARNESS_APPROVAL_URL", "HARNESS_APPROVAL_TOKEN", "GOOGLE_TOKEN_FILE", "GOOGLE_CLIENT_SECRET_FILE", "GOOGLE_MAX_SENDS_PER_HOUR") if os.environ.get(k)}
+        extra["mcp_servers"] = [McpStdioServer(
+            name="google", command=sys.executable, args=[str(Path(__file__).resolve().parent / "google_mcp.py")], env=env or None,
+        )]
+    config = LocalAgentConfig(model=model_name, capabilities=CapabilitiesConfig(), hooks=[critical_guard_hook], **extra)
     try:
         async with Agent(config) as agent:
             response = await agent.chat(prompt)

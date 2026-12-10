@@ -18,6 +18,8 @@ os.environ["SCRATCH_ROOT"] = str(WORKSPACE / "_harness_tmp")
 os.environ["OLLAMA_URL"] = "http://127.0.0.1:9/api/chat"  # discard port: always refused
 os.environ["ROUTER_TIMEOUT_S"] = "1"
 os.environ["AGENTS_FILE"] = str(_TMP / "agents.json")
+os.environ["GOOGLE_TOKEN_FILE"] = str(_TMP / "google" / "google_token.json")  # never the real login
+os.environ["GOOGLE_CLIENT_SECRET_FILE"] = str(_TMP / "google" / "client_secret.json")
 for key in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "ALERT_WEBHOOK_URL", "ALERT_EMAIL_TO", "SMTP_HOST"):
     os.environ[key] = ""
 

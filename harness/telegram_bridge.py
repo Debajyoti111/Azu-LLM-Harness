@@ -18,7 +18,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from harness import config, db, approvals, engine, router, workers
+from harness import config, db, approvals, engine, google_auth, google_tools, router, workers
 from harness.telegram_api import LiveMessage, TelegramClient, TelegramError
 
 STATE_DIR = config.BASE_DIR / ".harness"
@@ -60,6 +60,9 @@ HELP_TEXT = """**One chat for all your agents.** Just type a request.
 
 **Safety**
 - Risky actions (deleting files, secrets, paths outside your workspace) pause and ask you with Allow / Deny buttons. No answer in 10 minutes counts as Deny.
+
+**Google**
+- `/google` shows whether Gmail, Calendar and Drive are connected and how to log in. Sending mail and creating or changing events or files always asks you first.
 
 **Context**
 - `/history` · `/forget <n>` · `/clear` (alias `/new`) wipes this project's context
@@ -193,6 +196,8 @@ class Harness:
             await self.cmd_model(arg, active)
         elif cmd == "/setmodel":
             await self.cmd_setmodel(arg)
+        elif cmd == "/google":
+            await self.cmd_google()
         elif cmd in {"/history", "/forget", "/clear", "/new"}:
             await self.cmd_context(cmd, arg, active)
         elif cmd == "/status":
@@ -206,6 +211,24 @@ class Harness:
         else:
             return False
         return True
+
+    async def cmd_google(self) -> None:
+        info = google_auth.status()
+        login_hint = "Log in on the PC: `python -m harness.google_auth login` (setup: docs/GOOGLE_SETUP.md)."
+        if not info["logged_in"]:
+            await self.say(f"Google is **not connected**.\n{login_hint}")
+            return
+        scopes = ", ".join(google_auth.short_scope(s) for s in info["scopes"]) or "unknown"
+        try:  # network call: keep it off the event loop and short
+            email = await asyncio.wait_for(asyncio.to_thread(google_tools.account_email), 8)
+        except (asyncio.TimeoutError, Exception):  # noqa: BLE001 - status must never fail the command
+            email = None
+        who = f"**{email}**" if email else "(account address unavailable; the token may have expired)"
+        extra = "" if email else f"\nIf it stopped working: {login_hint}"
+        await self.say(
+            f"Google is **connected** as {who}.\nScopes: {scopes}\n"
+            f"Writes (send mail, create/update events, create files) need your Allow tap; limit {google_tools.max_writes_per_hour()}/hour.{extra}"
+        )
 
     async def cmd_delete(self, arg: str, active: dict | None) -> None:
         target = db.find_session(arg) if arg else active

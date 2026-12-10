@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from shutil import which
 
-from harness import approvals, config
+from harness import approvals, config, google_auth, google_tools
 
 STREAM_LINE_LIMIT = 32 * 1024 * 1024  # stream-json lines can carry large tool results
 IS_WINDOWS = os.name == "nt"
@@ -191,6 +191,25 @@ def ensure_hook_settings() -> Path:
     return HOOK_SETTINGS_PATH
 
 
+MCP_CONFIG_PATH = config.BASE_DIR / ".harness" / "claude-mcp-config.json"
+
+
+def ensure_google_mcp_config() -> Path:
+    """Write the MCP config that gives Claude the Google tools (only used once Google is logged in)."""
+    server = config.BASE_DIR / "harness" / "google_mcp.py"
+    spec = {"mcpServers": {"google": {
+        "command": sys.executable,
+        "args": [str(server)],
+        # Claude Code may not pass the bridge's approval address to MCP servers, so forward it explicitly.
+        "env": {k: "${%s:-}" % k for k in ("HARNESS_APPROVAL_URL", "HARNESS_APPROVAL_TOKEN")},
+    }}}
+    body = json.dumps(spec, indent=2)
+    MCP_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if not MCP_CONFIG_PATH.is_file() or MCP_CONFIG_PATH.read_text(encoding="utf-8") != body:
+        MCP_CONFIG_PATH.write_text(body, encoding="utf-8")
+    return MCP_CONFIG_PATH
+
+
 def build_claude_cmd(model: str, resume_id: str | None, unattended: bool, claude_bin: str = "claude") -> list[str]:
     """Build the headless Claude Code command. The prompt is sent on stdin, never in argv."""
     cmd = [
@@ -205,10 +224,14 @@ def build_claude_cmd(model: str, resume_id: str | None, unattended: bool, claude
         "--settings",
         str(ensure_hook_settings()),
     ]
+    allowed = config.CLAUDE_ALLOWED_TOOLS
+    if google_auth.is_configured():
+        cmd += ["--mcp-config", str(ensure_google_mcp_config())]
+        allowed += "," + ",".join(f"mcp__google__{n}" for n in google_tools.TOOL_NAMES)  # approvals are enforced in the server
     if resume_id:
         cmd += ["--resume", resume_id]
     if unattended:
-        cmd += ["--permission-mode", "dontAsk", "--allowedTools", config.CLAUDE_ALLOWED_TOOLS]
+        cmd += ["--permission-mode", "dontAsk", "--allowedTools", allowed]
     return cmd
 
 
@@ -298,7 +321,11 @@ async def stream_claude(
     parser = ClaudeStreamParser()
     exit_info: dict = {}
     got_final = False
-    async for line in process_lines(build_claude_cmd(model, resume_id, unattended, claude_bin), cwd, prompt, timeout_s):
+    env = None
+    if google_auth.is_configured():
+        # A Google write waits for the Telegram tap inside the MCP tool call; keep Claude from timing the call out first.
+        env = {**os.environ, "MCP_TOOL_TIMEOUT": str((approvals.APPROVAL_TIMEOUT_S + 120) * 1000)}
+    async for line in process_lines(build_claude_cmd(model, resume_id, unattended, claude_bin), cwd, prompt, timeout_s, env=env):
         info = _parse_exit(line)
         if info is not None:
             exit_info = info
