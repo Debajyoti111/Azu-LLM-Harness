@@ -71,6 +71,23 @@ PROMPT_MODEL_PATTERNS: list[tuple[re.Pattern[str], dict[str, str]]] = [
 ]
 
 
+META_MODELS_PATTERN = re.compile(
+    r"(?:^/models$|\b(?:which|what|other)\s+models\b|\broute\s+requests?\s+to\s+other\s+models\b|\bavailable\s+models\b)",
+    re.I,
+)
+
+
+def describe_orchestrator_models(local_model: str) -> str:
+    """Return the live 3-LLM orchestrator model inventory and routing rules."""
+    return (
+        "**Desktop LLM Orchestrator Models:**\n"
+        f"- **Local (Ollama):** `{local_model}` — pure Q&A, simple text, and scoped file/URL tasks (\\$0).\n"
+        "- **Claude Code CLI:** `haiku` (light), `sonnet` (`claude-sonnet-5-5`, implementation), `opus` (Opus 5.5, reviews & security audits only).\n"
+        f"- **Antigravity SDK (Gemini):** `{GEMINI_LIGHT_MODEL}` (light), `{GEMINI_HYDROGEN_MODEL}` (implementation & Claude-limit fallback).\n\n"
+        "**Prompt Overrides:** Prefix any message with `use local`, `use haiku`, `use sonnet`, `use opus`, `use hydrogen`, `use flash-lite`, `use claude`, or `use antigravity`."
+    )
+
+
 def extract_prompt_override(task: str) -> dict[str, str]:
     """Detect explicit model/provider instructions inside the user prompt."""
     for pattern, override in PROMPT_MODEL_PATTERNS:
@@ -183,20 +200,45 @@ def _clean_local_output(text: str) -> str:
     return re.sub(r"(?is)<thinking>.*?</thinking>", "", text).strip()
 
 
+def _select_local_tools(task: str) -> list[dict]:
+    """Attach only the tools relevant to the prompt so 7B does not hallucinate tool calls."""
+    low = task.lower()
+    selected_names: set[str] = set()
+    if re.search(r"https?://", task, re.I):
+        selected_names.add("fetch_url")
+    if re.search(r"\b(file|files|folder|directory|dir|repo|project|read|list|summarize\s+(?:this|the|my)?\s*(?:dir|folder|repo|project))\b|[a-z]:\\", low):
+        selected_names.update({"list_dir", "read_file"})
+    if re.search(r"\b(edit|modify|update|write|create|save|fix|add|delete)\b.*\b(file|script|code|config|readme)\b", low):
+        selected_names.update({"list_dir", "read_file", "write_file", "edit_file"})
+    if not selected_names:
+        return []
+    return [t for t in TOOL_SCHEMAS if t["function"]["name"] in selected_names]
+
+
 def run_local(task: str, model: str, project_dir: Path) -> str:
-    """Execute the task on Ollama with read/write file and web tools."""
-    rules = _load_local_rules()
-    system_prompt = (
-        f"You are a local assistant working in '{project_dir}'. "
-        "Available tools: list_dir, read_file, write_file, edit_file, fetch_url, web_search.\n\n"
-        f"{rules}"
-    ).strip()
+    """Execute the task on Ollama, attaching tools only when files or URLs are requested."""
+    tools = _select_local_tools(task)
+    if not tools:
+        return call_ollama(
+            model,
+            [
+                {"role": "system", "content": "You are a helpful senior engineer on Windows PowerShell. Give clear, accurate, concise answers."},
+                {"role": "user", "content": task},
+            ],
+        )
+
     messages: list[dict] = [
-        {"role": "system", "content": system_prompt},
+        {
+            "role": "system",
+            "content": (
+                f"You are a local assistant in '{project_dir}'. "
+                "Use ONLY the provided tools to inspect the requested files or URL, then write a concise prose answer. Never echo raw tool output."
+            ),
+        },
         {"role": "user", "content": task},
     ]
-    for _ in range(5):
-        msg = call_ollama_raw(model, messages, tools=TOOL_SCHEMAS)
+    for _ in range(4):
+        msg = call_ollama_raw(model, messages, tools=tools)
         messages.append(msg)
         tool_calls = _extract_tool_calls(msg)
         if not tool_calls:
@@ -311,6 +353,11 @@ def main() -> int:
     if not project_dir.is_dir():
         print(f"Error: project directory not found: {project_dir}", file=sys.stderr)
         return 1
+
+    if META_MODELS_PATTERN.search(args.task) and not args.force:
+        print("[Router -> orchestrator/models] Desktop model inventory requested.", file=sys.stderr, flush=True)
+        print(describe_orchestrator_models(args.model))
+        return 0
 
     prompt_override = extract_prompt_override(args.task)
 
