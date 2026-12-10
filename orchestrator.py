@@ -13,6 +13,16 @@ import urllib.request
 from pathlib import Path
 
 from critical_notify import is_critical_action, send_alert
+from db import (
+    append_message,
+    clear_session_messages,
+    create_session,
+    delete_message_by_position,
+    find_session,
+    format_prompt_with_context,
+    get_active_session,
+    get_messages,
+)
 from local_tools import TOOL_SCHEMAS, execute_local_tool
 
 
@@ -335,83 +345,17 @@ async def run_antigravity(task: str, project_dir: Path, model_name: str) -> str:
 
 
 ALLOWED_UNATTENDED_ROOT = Path(os.environ.get("ALLOWED_UNATTENDED_ROOT", r"E:\Personal_Projects")).resolve()
-SESSION_FILE = Path(__file__).resolve().parent / "session_history.json"
-MAX_HISTORY_TURNS = 8
-MAX_HISTORY_CHARS = 6000
 
 
-def load_session_history() -> list[dict[str, str]]:
-    """Load recent cross-model conversation turns from disk."""
-    if not SESSION_FILE.is_file():
-        return []
-    try:
-        data = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except (json.JSONDecodeError, OSError):
-        return []
-
-
-def append_session_turn(provider: str, model: str, prompt: str, response: str) -> None:
-    """Persist a completed turn so the next model keeps conversation context."""
-    history = load_session_history()
-    history.append(
-        {
-            "provider": provider,
-            "model": model,
-            "prompt": prompt[:1000],
-            "response": response[:2000],
-        }
-    )
-    SESSION_FILE.write_text(json.dumps(history[-MAX_HISTORY_TURNS:], indent=2), encoding="utf-8")
-
-
-def clear_session_history() -> None:
-    """Delete shared cross-model conversation history."""
-    if SESSION_FILE.is_file():
-        SESSION_FILE.unlink()
-
-
-def delete_session_turn(index_one_based: int) -> bool:
-    """Delete a specific 1-based turn from shared history; return True if removed."""
-    history = load_session_history()
-    idx = index_one_based - 1
-    if idx < 0 or idx >= len(history):
-        return False
-    history.pop(idx)
-    SESSION_FILE.write_text(json.dumps(history, indent=2), encoding="utf-8")
-    return True
-
-
-def format_session_summary() -> str:
-    """Return a numbered summary of stored cross-model context turns."""
-    history = load_session_history()
-    if not history:
-        return "Shared context is empty."
-    lines = ["**Shared Context Turns:**"]
-    for i, turn in enumerate(history, start=1):
-        lines.append(f"{i}. [{turn.get('provider')}/{turn.get('model')}] {turn.get('prompt', '')[:80]}")
-    lines.append("\nUse `/forget <number>` to delete one turn or `/new` to clear all.")
-    return "\n".join(lines)
-
-
-def format_prompt_with_history(task: str) -> str:
-    """Prepend compact shared conversation history when present."""
-    history = load_session_history()
-    if not history:
-        return task
-    lines: list[str] = ["<conversation_history>"]
-    total = 0
-    for turn in history[-MAX_HISTORY_TURNS:]:
-        entry = (
-            f"User: {turn.get('prompt', '')}\n"
-            f"Assistant ({turn.get('provider', '')}/{turn.get('model', '')}): {turn.get('response', '')}"
-        )
-        if total + len(entry) > MAX_HISTORY_CHARS:
-            break
-        lines.append(entry)
-        total += len(entry)
-    lines.append("</conversation_history>\n")
-    lines.append(f"Current request: {task}")
+def format_session_summary(session_id: str, session_name: str) -> str:
+    """Return a numbered summary of stored SQLite turns for a session."""
+    msgs = get_messages(session_id)
+    if not msgs:
+        return f"Chat `[{session_id}] {session_name}` has no messages yet."
+    lines = [f"**Chat `[{session_id}] {session_name}` History:**"]
+    for i, m in enumerate(msgs, start=1):
+        lines.append(f"{i}. [{m['provider']}/{m['model']}] {m['prompt'][:80]}")
+    lines.append("\nUse `/forget <number>` to delete a turn or `/new` to clear this chat.")
     return "\n".join(lines)
 
 
@@ -439,30 +383,38 @@ def main() -> int:
     parser.add_argument("--tier", choices=["light", "standard", "heavy"], help="Override task complexity tier.")
     parser.add_argument("--claude-model", help="Explicit Claude model alias/name (overrides tier default).")
     parser.add_argument("--gemini-model", help="Explicit Gemini model name (overrides tier default).")
+    parser.add_argument("--session", help="SQLite session ID or name (defaults to active session).")
     parser.add_argument("--unattended", action="store_true", help="Pass --permission-mode dontAsk + --allowedTools to Claude Code.")
-    parser.add_argument("--new", action="store_true", help="Clear shared cross-model conversation history before running.")
+    parser.add_argument("--new", action="store_true", help="Clear messages in the active session before running.")
     args = parser.parse_args()
-
-    if args.new or args.task.strip().lower() in {"/new", "/clear"}:
-        clear_session_history()
-        print("Started a new session (history cleared).")
-        return 0
-
-    task_stripped = args.task.strip()
-    if task_stripped.lower() == "/history":
-        print(format_session_summary())
-        return 0
-
-    forget_match = re.match(r"^/(?:forget|delete)\s+(\d+)$", task_stripped, re.I)
-    if forget_match:
-        num = int(forget_match.group(1))
-        print(f"Deleted turn {num}." if delete_session_turn(num) else f"Turn {num} not found.")
-        return 0
 
     project_dir = Path(args.project).resolve()
     if not project_dir.is_dir():
         print(f"Error: project directory not found: {project_dir}", file=sys.stderr)
         return 1
+
+    session = find_session(args.session) if args.session else get_active_session()
+    if not session:
+        session = create_session("default", str(project_dir), activate=True)
+
+    session_id = session["id"]
+    session_name = session["name"]
+
+    if args.new or args.task.strip().lower() in {"/new", "/clear"}:
+        clear_session_messages(session_id)
+        print(f"Cleared messages in `[{session_id}] {session_name}`.")
+        return 0
+
+    task_stripped = args.task.strip()
+    if task_stripped.lower() == "/history":
+        print(format_session_summary(session_id, session_name))
+        return 0
+
+    forget_match = re.match(r"^/(?:forget|delete)\s+(\d+)$", task_stripped, re.I)
+    if forget_match:
+        num = int(forget_match.group(1))
+        print(f"Deleted turn {num}." if delete_message_by_position(session_id, num) else f"Turn {num} not found.")
+        return 0
 
     if META_MODELS_PATTERN.search(args.task) and not args.force:
         print("[Router -> orchestrator/models] Desktop model inventory requested.", file=sys.stderr, flush=True)
@@ -488,9 +440,9 @@ def main() -> int:
     _, default_claude, default_gemini = TIER_POLICY[tier]
     claude_model = args.claude_model or prompt_override.get("claude_model") or default_claude
     gemini_model = args.gemini_model or prompt_override.get("gemini_model") or default_gemini
-    contextual_task = format_prompt_with_history(args.task)
+    contextual_task = format_prompt_with_context(session_id, args.task)
 
-    print(f"[Router -> tier={tier}, provider={provider}] {reason}", file=sys.stderr, flush=True)
+    print(f"[Chat {session_id} ({session_name}) | Router -> tier={tier}, provider={provider}] {reason}", file=sys.stderr, flush=True)
 
     if provider == "local":
         try:
@@ -498,7 +450,7 @@ def main() -> int:
             low = reply.lower()
             if any(m in low for m in ("unable to access", "cannot access", "can't perform", "insufficient data", "no instant results")):
                 raise RuntimeError("Local model lacks workspace or web search data")
-            append_session_turn("local", args.model, args.task, reply)
+            append_message(session_id, "local", args.model, args.task, reply)
             print(reply)
             return 0
         except Exception as exc:
@@ -517,7 +469,7 @@ def main() -> int:
         try:
             print(f"[Claude model -> {claude_model}]", file=sys.stderr, flush=True)
             reply = run_claude(contextual_task, project_dir, use_unattended, claude_model)
-            append_session_turn("claude", claude_model, args.task, reply)
+            append_message(session_id, "claude", claude_model, args.task, reply)
             print(reply)
             return 0
         except RuntimeError as exc:
@@ -525,14 +477,14 @@ def main() -> int:
                 raise
             print(f"[Fallback -> antigravity ({gemini_model})] Claude limit reached: {exc}", file=sys.stderr, flush=True)
             reply = asyncio.run(run_antigravity(contextual_task, project_dir, gemini_model))
-            append_session_turn("antigravity", gemini_model, args.task, reply)
+            append_message(session_id, "antigravity", gemini_model, args.task, reply)
             print(reply)
             return 0
 
     print(f"[Antigravity model -> {gemini_model}]", file=sys.stderr, flush=True)
     try:
         reply = asyncio.run(run_antigravity(contextual_task, project_dir, gemini_model))
-        append_session_turn("antigravity", gemini_model, args.task, reply)
+        append_message(session_id, "antigravity", gemini_model, args.task, reply)
         print(reply)
         return 0
     except Exception as exc:
@@ -540,7 +492,7 @@ def main() -> int:
             raise
         print(f"[Fallback -> claude ({claude_model})] Antigravity failed: {exc}", file=sys.stderr, flush=True)
         reply = run_claude(contextual_task, project_dir, use_unattended, claude_model)
-        append_session_turn("claude", claude_model, args.task, reply)
+        append_message(session_id, "claude", claude_model, args.task, reply)
         print(reply)
         return 0
 
