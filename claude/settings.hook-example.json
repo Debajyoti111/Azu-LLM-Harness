@@ -1,9 +1,14 @@
 {
   "hooks": {
-    "PermissionRequest": [
+    "PreToolUse": [
       {
-        "type": "command",
-        "command": "python \"E:\\Personal_Projects\\LLM Orchestrator\\critical_notify.py\" --claude-hook"
+        "matcher": "Bash|Write|Edit|MultiEdit|Read|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"E:\\Personal_Projects\\LLM Orchestrator\\critical_notify.py\" --pretooluse"
+          }
+        ]
       }
     ]
   }

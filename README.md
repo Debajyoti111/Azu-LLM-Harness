@@ -1,10 +1,31 @@
 # LLM Orchestrator
 
-Route tasks from a small local Ollama model to **Local Ollama**, **Claude Code**, or **Antigravity**.
+One Telegram chat for all your local agents: **Claude Code**, **Antigravity (Gemini)**, **local Ollama**, and any CLI agent you add in `agents.json`. Each project keeps its own context and folder, jobs stream live progress, and a request with no project gets a temporary project that the local model names for you.
+
+See [DESIGN.md](DESIGN.md) for how it works and [AUDIT.md](AUDIT.md) for the review that led to this design.
+
+## Quick start (Telegram)
+
+1. Copy `.env.example` to `.env` and set `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` (and ideally `TELEGRAM_USER_ID`).
+2. `.\start-orchestrator.ps1` (starts Ollama and the bridge; add `-WithOpenClaw` only if OpenClaw uses a different bot).
+3. Message the bot: `fix the failing tests in E:\Personal_Projects\my-app`, `use opus review the auth design`, or just `build me a CLI that renames photos by date`. Send `/help` for commands.
+
+## Tests
+
+```powershell
+python -m unittest discover -s tests -t .
+```
 
 ## Files
+- `telegram_bridge.py` — async Telegram front end (commands, per-project job queues, live progress, `/cancel`).
+- `engine.py` — project resolution, temp projects and naming, running a turn with fallback.
+- `router.py` — `use X` overrides, keyword heuristics, Ollama classifier.
+- `workers.py` — streaming workers for Claude Code, Antigravity, Ollama and custom CLI agents.
+- `telegram_api.py` — Bot API client, Markdown→HTML, throttled live message.
+- `db.py` — SQLite projects and transcripts. `config.py` — settings from `.env`.
+- `critical_notify.py` — alerts plus the blocking Claude Code `PreToolUse` hook.
+- `orchestrator.py` — command-line entry point (also used by the OpenClaw skill).
 - `install.ps1` — Installs Claude Code, OpenClaw, Antigravity Python SDK, and pulls the local router model (`qwen2.5-coder:7b`).
-- `orchestrator.py` — Local Ollama router that dispatches tasks to `local`, `claude -p`, or `google.antigravity.Agent`.
 
 ## Setup Steps
 

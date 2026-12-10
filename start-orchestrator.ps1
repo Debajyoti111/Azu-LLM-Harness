@@ -1,7 +1,11 @@
 <#
 .SYNOPSIS
-    Starts Ollama, OpenClaw Dashboard Gateway, and runs the Telegram Orchestrator Bridge in the foreground with live logs.
+    Starts Ollama and runs the Telegram harness bridge in the foreground with live logs.
+.PARAMETER WithOpenClaw
+    Also start the OpenClaw gateway. Only do this if OpenClaw uses a DIFFERENT Telegram bot token:
+    two processes polling the same bot get 409 Conflict errors and silently lose messages.
 #>
+param([switch]$WithOpenClaw)
 $ErrorActionPreference = "Continue"
 
 Write-Host "=== 1. Starting Ollama (GPU Offload) ===" -ForegroundColor Cyan
@@ -20,6 +24,7 @@ try {
     }
 }
 
+if ($WithOpenClaw) {
 Write-Host "`n=== 2. Starting OpenClaw Dashboard ===" -ForegroundColor Cyan
 $gwUp = Test-NetConnection -ComputerName 127.0.0.1 -Port 18789 -InformationLevel Quiet -WarningAction SilentlyContinue
 if (-not $gwUp) {
@@ -42,6 +47,9 @@ if ($gwUp) {
 } else {
     Write-Warning "OpenClaw Gateway did not bind to 127.0.0.1:18789 within 15s."
 }
+} else {
+    Write-Host "`n=== 2. OpenClaw skipped (pass -WithOpenClaw to start it) ===" -ForegroundColor DarkGray
+}
 
 Write-Host "`n=== 3. Running Telegram Orchestrator Bridge (Foreground Logs) ===" -ForegroundColor Cyan
 $bridgeScript = Join-Path $PSScriptRoot "telegram_bridge.py"
@@ -52,9 +60,11 @@ if (-not (Test-Path $pythonExe)) {
 
 $existing = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -like "*telegram_bridge.py*" }
-if ($existing) {
-    Write-Host "Stopping background bridge (pid $($existing.ProcessId)) to attach foreground logs..." -ForegroundColor Yellow
-    Stop-Process -Id $existing.ProcessId -Force -ErrorAction SilentlyContinue
+foreach ($proc in @($existing)) {
+    if ($proc) {
+        Write-Host "Stopping background bridge (pid $($proc.ProcessId)) to attach foreground logs..." -ForegroundColor Yellow
+        Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+    }
 }
 
 Write-Host "Press Ctrl+C to stop the Telegram bridge.`n" -ForegroundColor DarkGray

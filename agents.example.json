@@ -1,0 +1,16 @@
+{
+  "_comment": "Copy to agents.json to make more local agents reachable from Telegram. Say 'use <name>' in a message to pick one. Prefer \"stdin\": true so the prompt is piped in, never placed on the command line. The commands below are examples: check each tool's --help for your installed version before enabling.",
+  "codex": {
+    "description": "OpenAI Codex CLI, non-interactive",
+    "cmd": ["codex", "exec", "-"],
+    "stdin": true,
+    "timeout": 1800,
+    "enabled": false
+  },
+  "aider": {
+    "description": "Aider pair programmer, one message then exit",
+    "cmd": ["aider", "--yes-always", "--no-stream", "--message-file", "-"],
+    "stdin": true,
+    "enabled": false
+  }
+}
