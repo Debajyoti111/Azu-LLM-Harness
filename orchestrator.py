@@ -1,0 +1,263 @@
+"""3-tier local-LLM orchestrator routing across Ollama, Claude Code, and Antigravity."""
+
+import argparse
+import asyncio
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from critical_notify import is_critical_action, send_alert
+
+
+def load_dotenv(env_path: Path) -> None:
+    """Load key=value pairs from a .env file into os.environ without overwriting existing vars."""
+    if not env_path.is_file():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+load_dotenv(Path(__file__).resolve().parent / ".env")
+
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434/api/chat")
+DEFAULT_LOCAL_MODEL = os.environ.get("LOCAL_ROUTER_MODEL", "qwen2.5-coder:7b")
+
+GEMINI_LIGHT_MODEL = os.environ.get("GEMINI_LIGHT_MODEL", "gemini-3.5-flash-lite")
+GEMINI_HYDROGEN_MODEL = os.environ.get("GEMINI_HYDROGEN_MODEL", "gemini-4-hydrogen")
+
+# Tier -> (default_provider, claude_model_alias, gemini_fallback_model)
+TIER_POLICY: dict[str, tuple[str, str, str]] = {
+    "light": ("claude", "haiku", GEMINI_LIGHT_MODEL),
+    "standard": ("claude", "sonnet", GEMINI_HYDROGEN_MODEL),
+    "heavy": ("claude", "opus", GEMINI_HYDROGEN_MODEL),
+}
+
+ROUTER_SYSTEM_PROMPT = """You are a cost-aware 3-tier task router. Classify the user's request and return ONLY valid JSON:
+{"tier": "light" | "standard" | "heavy", "provider": "local" | "claude" | "antigravity", "reason": "<short reason>"}
+
+Tier rules (strictly use the lightest tier that fits):
+- "light": Summarizing, fetching/presenting website data, simple text generation, data analysis, quick Q&A.
+  - Use provider "local" for pure Q&A, explanations, or text generation without files/web.
+  - Use provider "claude" (Haiku) or "antigravity" (Flash-Lite) when files, shell, or web fetch are needed.
+  - NEVER pick "heavy" or "standard" for summarizing, text generation, or simple data analysis.
+- "standard": ALL implementation tasks — writing features, coding, bug fixes, writing tests, or routine refactors.
+  - Use provider "claude" (Sonnet) or "antigravity" (Gemini Hydrogen).
+- "heavy": ONLY heavy architecture/design reviews, security auditing, implementation reviews, and design improvement proposals.
+  - NEVER pick "heavy" (Claude Opus) for implementation tasks; implementation ALWAYS goes to "standard" (Sonnet / Gemini Hydrogen).
+"""
+
+CLAUDE_LIMIT_MARKERS = ("rate limit", "usage limit", "limit reached", "quota", "429", "too many requests")
+
+PROMPT_MODEL_PATTERNS: list[tuple[re.Pattern[str], dict[str, str]]] = [
+    (re.compile(r"\b(?:use|with|via|run)\s+(?:claude\s+)?opus\b", re.I), {"provider": "claude", "claude_model": "opus", "tier": "heavy"}),
+    (re.compile(r"\b(?:use|with|via|run)\s+(?:claude\s+)?sonnet\b", re.I), {"provider": "claude", "claude_model": "sonnet", "tier": "standard"}),
+    (re.compile(r"\b(?:use|with|via|run)\s+(?:claude\s+)?haiku\b", re.I), {"provider": "claude", "claude_model": "haiku", "tier": "light"}),
+    (re.compile(r"\b(?:use|with|via|run)\s+(?:gemini\s+)?hydrogen\b", re.I), {"provider": "antigravity", "gemini_model": GEMINI_HYDROGEN_MODEL, "tier": "standard"}),
+    (re.compile(r"\b(?:use|with|via|run)\s+(?:gemini\s+)?flash[- ]?lite\b", re.I), {"provider": "antigravity", "gemini_model": GEMINI_LIGHT_MODEL, "tier": "light"}),
+    (re.compile(r"\b(?:use|with|via|run)\s+(?:local|ollama)\b", re.I), {"provider": "local", "tier": "light"}),
+    (re.compile(r"\b(?:use|with|via|run)\s+(?:claude(?:\s+code)?)\b", re.I), {"provider": "claude"}),
+    (re.compile(r"\b(?:use|with|via|run)\s+(?:antigravity|gemini)\b", re.I), {"provider": "antigravity"}),
+]
+
+
+def extract_prompt_override(task: str) -> dict[str, str]:
+    """Detect explicit model/provider instructions inside the user prompt."""
+    for pattern, override in PROMPT_MODEL_PATTERNS:
+        if pattern.search(task):
+            return dict(override)
+    return {}
+
+
+def call_ollama(model: str, messages: list[dict], json_mode: bool = False) -> str:
+    """Send a chat request to the local Ollama server and return the assistant message."""
+    payload: dict = {"model": model, "messages": messages, "stream": False}
+    if json_mode:
+        payload["format"] = "json"
+
+    req = urllib.request.Request(
+        OLLAMA_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return data["message"]["content"].strip()
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Ollama unreachable at {OLLAMA_URL}: {exc}") from exc
+
+
+def route_task(task: str, model: str) -> tuple[str, str, str]:
+    """Use the local model to select (tier, provider, reason)."""
+    raw = call_ollama(
+        model,
+        [
+            {"role": "system", "content": ROUTER_SYSTEM_PROMPT},
+            {"role": "user", "content": task},
+        ],
+        json_mode=True,
+    )
+    try:
+        parsed = json.loads(raw)
+        tier = str(parsed.get("tier", "light")).lower()
+        provider = str(parsed.get("provider", "local")).lower()
+        if tier not in TIER_POLICY:
+            tier = "light"
+        if provider not in {"local", "claude", "antigravity"}:
+            provider = TIER_POLICY[tier][0]
+        return tier, provider, str(parsed.get("reason", ""))
+    except json.JSONDecodeError:
+        return "light", "local", "Router returned non-JSON; falling back to local."
+
+
+def run_local(task: str, model: str) -> str:
+    """Execute the task directly on the local Ollama model."""
+    return call_ollama(model, [{"role": "user", "content": task}])
+
+
+def run_claude(task: str, project_dir: Path, unattended: bool, model_alias: str) -> str:
+    """Execute the task via Claude Code headless CLI with the selected model tier."""
+    claude_bin = shutil.which("claude")
+    if not claude_bin:
+        raise RuntimeError("Claude Code CLI ('claude') not found on PATH.")
+
+    cmd = [claude_bin, "-p", task, "--model", model_alias, "--output-format", "json"]
+    if unattended:
+        cmd.extend(["--permission-mode", "dontAsk", "--allowedTools", "Read,Glob,Grep,Bash,Edit,Write"])
+
+    result = subprocess.run(
+        cmd,
+        cwd=str(project_dir),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise RuntimeError(f"Claude Code failed ({result.returncode}): {detail}")
+
+    try:
+        payload = json.loads(result.stdout)
+        return payload.get("result", result.stdout)
+    except json.JSONDecodeError:
+        return result.stdout.strip()
+
+
+async def run_antigravity(task: str, project_dir: Path, model_name: str) -> str:
+    """Execute the task via the Antigravity Python SDK using the selected Gemini model."""
+    try:
+        from google.antigravity import Agent, CapabilitiesConfig, LocalAgentConfig, types
+        from google.antigravity.hooks import pre_tool_call_decide
+    except ImportError as exc:
+        raise RuntimeError("google-antigravity is not installed. Run install.ps1 first.") from exc
+
+    @pre_tool_call_decide
+    def critical_guard_hook(call: types.ToolCall) -> types.HookResult:
+        """Allow safe tools silently; alert and block only on critical/destructive calls."""
+        critical, reason = is_critical_action(call.name, call.args)
+        if not critical:
+            return types.HookResult(allow=True)
+        send_alert(
+            f"Antigravity blocked critical tool ({call.name})",
+            f"Reason: {reason}\nArgs: {json.dumps(call.args)[:400]}",
+        )
+        return types.HookResult(allow=False, message=f"Blocked critical action ({reason}); alert sent.")
+
+    prev_cwd = os.getcwd()
+    os.chdir(project_dir)
+    try:
+        config = LocalAgentConfig(
+            model=model_name,
+            capabilities=CapabilitiesConfig(),
+            hooks=[critical_guard_hook],
+        )
+        async with Agent(config) as agent:
+            response = await agent.chat(task)
+            chunks: list[str] = []
+            async for token in response:
+                chunks.append(token)
+            return "".join(chunks)
+    finally:
+        os.chdir(prev_cwd)
+
+
+def is_claude_limit_error(err: Exception) -> bool:
+    """Return True when a Claude error indicates a rate/usage limit."""
+    msg = str(err).lower()
+    return any(marker in msg for marker in CLAUDE_LIMIT_MARKERS)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="3-tier router across Local Ollama, Claude Code, and Antigravity.")
+    parser.add_argument("task", help="Task prompt to route and execute.")
+    parser.add_argument("--project", default=".", help="Target project directory (default: current directory).")
+    parser.add_argument("--model", default=DEFAULT_LOCAL_MODEL, help=f"Local Ollama router model (default: {DEFAULT_LOCAL_MODEL}).")
+    parser.add_argument("--force", choices=["local", "claude", "antigravity"], help="Skip router and force a provider.")
+    parser.add_argument("--tier", choices=["light", "standard", "heavy"], help="Override task complexity tier.")
+    parser.add_argument("--claude-model", help="Explicit Claude model alias/name (overrides tier default).")
+    parser.add_argument("--gemini-model", help="Explicit Gemini model name (overrides tier default).")
+    parser.add_argument("--unattended", action="store_true", help="Pass --permission-mode dontAsk + --allowedTools to Claude Code.")
+    args = parser.parse_args()
+
+    project_dir = Path(args.project).resolve()
+    if not project_dir.is_dir():
+        print(f"Error: project directory not found: {project_dir}", file=sys.stderr)
+        return 1
+
+    prompt_override = extract_prompt_override(args.task)
+
+    if args.force:
+        tier = args.tier or prompt_override.get("tier") or "standard"
+        provider, reason = args.force, "forced by --force flag"
+    elif "provider" in prompt_override and "tier" in prompt_override:
+        tier = args.tier or prompt_override["tier"]
+        provider, reason = prompt_override["provider"], "explicitly requested in prompt"
+    else:
+        tier, provider, reason = route_task(args.task, args.model)
+        if args.tier:
+            tier = args.tier
+        if "provider" in prompt_override:
+            provider = prompt_override["provider"]
+            reason = f"provider overridden in prompt ({reason})"
+
+    _, default_claude, default_gemini = TIER_POLICY[tier]
+    claude_model = args.claude_model or prompt_override.get("claude_model") or default_claude
+    gemini_model = args.gemini_model or prompt_override.get("gemini_model") or default_gemini
+
+    print(f"[Router -> tier={tier}, provider={provider}] {reason}", file=sys.stderr)
+
+    if provider == "local":
+        print(run_local(args.task, args.model))
+        return 0
+
+    if provider == "claude":
+        try:
+            print(f"[Claude model -> {claude_model}]", file=sys.stderr)
+            print(run_claude(args.task, project_dir, args.unattended, claude_model))
+            return 0
+        except RuntimeError as exc:
+            if not is_claude_limit_error(exc):
+                raise
+            print(f"[Fallback -> antigravity ({gemini_model})] Claude limit reached: {exc}", file=sys.stderr)
+            print(asyncio.run(run_antigravity(args.task, project_dir, gemini_model)))
+            return 0
+
+    print(f"[Antigravity model -> {gemini_model}]", file=sys.stderr)
+    print(asyncio.run(run_antigravity(args.task, project_dir, gemini_model)))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
