@@ -4,7 +4,6 @@ import asyncio
 import json
 import os
 import sqlite3
-import stat
 import subprocess
 import sys
 import textwrap
@@ -212,6 +211,18 @@ def write_fake_agent(tmp: Path, name: str, body: str) -> Path:
     return script
 
 
+def process_alive(pid: int) -> bool:
+    """Cross-platform liveness check (os.kill(pid, 0) is not supported on Windows)."""
+    if os.name == "nt":
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
+        return str(pid) in out.split()
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
 class EngineTests(unittest.TestCase):
     def setUp(self):
         self.db_path = temp_db()
@@ -263,17 +274,13 @@ class EngineTests(unittest.TestCase):
 
         asyncio.run(go())
         self.assertTrue(pids)
-        time.sleep(0.3)
-        with self.assertRaises(ProcessLookupError):
-            os.kill(pids[0], 0)
+        time.sleep(0.5)
+        self.assertFalse(process_alive(pids[0]))
 
     def test_fake_claude_resume_and_fallback(self):
-        bindir = self.tmp / "bin"
-        bindir.mkdir(exist_ok=True)
         log = self.tmp / "claude_args.log"
-        fake = bindir / "claude"
+        fake = self.tmp / "fake_claude.py"
         fake.write_text(textwrap.dedent(f"""\
-            #!{sys.executable}
             import json, sys
             args = sys.argv[1:]
             prompt = sys.stdin.read()
@@ -285,9 +292,8 @@ class EngineTests(unittest.TestCase):
             print(json.dumps({{"type": "assistant", "message": {{"content": [{{"type": "tool_use", "name": "Read", "input": {{"file_path": "a.py"}}}}]}}}}))
             print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "done: " + prompt[-20:], "session_id": "sess-42"}}))
         """))
-        fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
-        old_path = os.environ["PATH"]
-        os.environ["PATH"] = f"{bindir}{os.pathsep}{old_path}"
+        # Never rely on PATH here: on a real machine it would find the real Claude Code.
+        workers.CLAUDE_COMMAND = [sys.executable, str(fake)]
         try:
             first = asyncio.run(engine.run_turn(self.project, "use sonnet fix the bug", db_path=self.db_path, unattended=True))
             self.assertEqual(first.provider, "claude")
@@ -316,7 +322,7 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(fb.provider, "antigravity")
             self.assertEqual(fb.fallbacks_used, ["antigravity"])
         finally:
-            os.environ["PATH"] = old_path
+            workers.CLAUDE_COMMAND = None
 
 
 if __name__ == "__main__":

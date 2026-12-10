@@ -166,6 +166,9 @@ def _parse_exit(line: str) -> dict | None:
 # Claude Code
 # ---------------------------------------------------------------------------
 
+# Tests (or unusual installs) can set this to a full command prefix, e.g. [python, fake_claude.py].
+CLAUDE_COMMAND: list[str] | None = None
+
 HOOK_SETTINGS_PATH = config.BASE_DIR / ".harness" / "claude-hook-settings.json"
 
 
@@ -190,7 +193,7 @@ def ensure_hook_settings() -> Path:
 def build_claude_cmd(model: str, resume_id: str | None, unattended: bool, claude_bin: str = "claude") -> list[str]:
     """Build the headless Claude Code command. The prompt is sent on stdin, never in argv."""
     cmd = [
-        claude_bin,
+        *(CLAUDE_COMMAND or [claude_bin]),
         "-p",
         "--output-format",
         "stream-json",
@@ -288,7 +291,7 @@ async def stream_claude(
     timeout_s: int | None = None,
 ) -> AsyncIterator[Event]:
     timeout_s = timeout_s or config.JOB_TIMEOUT_S
-    claude_bin = which("claude")
+    claude_bin = which("claude") if not CLAUDE_COMMAND else "claude"
     if not claude_bin:
         raise WorkerError("Claude Code CLI ('claude') not found on PATH.")
     parser = ClaudeStreamParser()
