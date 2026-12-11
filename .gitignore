@@ -10,7 +10,7 @@ __pycache__/
 venv/
 
 # OpenClaw local config with tokens
-openclaw/openclaw.json
+integrations/openclaw/openclaw.json
 
 # Shared cross-model SQLite DB and legacy session history
 session_history.json
@@ -24,3 +24,7 @@ session_history.json
 
 # Local agent registry (may contain machine-specific paths)
 agents.json
+
+# Google OAuth secrets
+client_secret*.json
+google_token.json

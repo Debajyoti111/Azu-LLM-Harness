@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Write|Edit|MultiEdit|Read|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"E:\\Personal_Projects\\LLM Orchestrator\\harness\\critical_notify.py\" --pretooluse"
+          }
+        ]
+      }
+    ]
+  }
+}
